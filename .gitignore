@@ -1,0 +1,71 @@
+# Local credentials and settings
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+/secrets/
+credentials.json
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# Frontend and builds
+node_modules/
+dist/
+build/
+.vite/
+coverage/
+*.tsbuildinfo
+
+# Local databases, model caches and runtime files
+*.sqlite*
+*.db
+*.dump
+*.backup
+/pgdata/
+/backups/
+/models/
+.cache/
+*.safetensors
+*.gguf
+*.onnx
+*.pt
+*.bin
+*.log
+logs/
+uploads/
+
+# Review licenses and privacy before adding source material manually
+/data/policies/**
+/data/synthetic/**
+/evaluation/results/**
+!/data/policies/README.md
+!/data/synthetic/README.md
+!/evaluation/results/README.md
+
+# Local editors and OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+*.swp
+
+
+
+# Local AI development and planning
+/AGENTS.md
+/PROJECT.md
+/.agents/
