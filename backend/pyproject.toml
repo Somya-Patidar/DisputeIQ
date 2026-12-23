@@ -1,0 +1,16 @@
+[project]
+name = "disputeiq"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "fastapi>=0.115,<1",
+    "pydantic>=2.10,<3",
+    "uvicorn>=0.34,<1",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3,<10",
+    "httpx2>=2.0,<3",
+    "pip-tools>=7.5,<8",
+]

@@ -2,7 +2,7 @@
 
 An investigation assistant for issuing-bank employees handling domestic Indian Visa debit card purchases at points of sale and online.
 
-**Status — pre-M0.** The repository layout has been verified in WSL. These documents describe the planned system. There is no runnable application, deployment or measured performance yet.
+**Status — M0 in progress.** The FastAPI backend serves a health check. The investigation workflows, database and dashboard are planned.
 
 ## Why investigate a complaint?
 
@@ -48,9 +48,29 @@ The modular monolith keeps the workflow and transaction boundaries in one backen
 
 ## Development setup
 
-Use VS Code connected to WSL2 Ubuntu. From the repository root, inspect the documentation with `ls -la`. The initial archive contains only documentation and configuration templates. Git omits empty directories.
+Use VS Code connected to WSL2 Ubuntu with Python 3.12 and venv support. From the repository root, run the following commands to set up, test and start the backend.
 
-M0 will establish the Python and frontend manifests, database setup and verified startup instructions. No install or launch commands have been validated yet. Keep credentials in ignored local configuration. Use synthetic data only.
+```bash
+cd backend
+python3.12 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+python -m pip check
+python -m pytest -q
+python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+```
+
+In another WSL terminal, run `curl -i http://127.0.0.1:8000/health`. Expect HTTP 200 and `{"status":"ok"}`. Press Ctrl+C in the server terminal to stop Uvicorn. The health check needs no database, credentials or external services.
+
+Declare runtime and development dependencies in `backend/pyproject.toml`. After editing them, regenerate the combined lockfile from `backend/` with the virtual environment active.
+
+```bash
+python -m piptools compile --extra dev --allow-unsafe --strip-extras --no-emit-index-url --no-emit-trusted-host --output-file requirements.txt pyproject.toml
+```
+
+To update an existing `backend/.venv`, activate it and run `python -m piptools sync requirements.txt` from `backend/`. This also removes packages that are no longer in the lockfile.
+
+Keep credentials in ignored local configuration. Use synthetic data only.
 
 ## Roadmap and evaluation
 
