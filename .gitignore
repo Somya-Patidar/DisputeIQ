@@ -7,6 +7,7 @@
 *.p12
 *.pfx
 /secrets/
+/.aws/
 credentials.json
 
 # Python
@@ -63,9 +64,8 @@ uploads/
 Thumbs.db
 *.swp
 
-
-
 # Local AI development and planning
 /AGENTS.md
 /PROJECT.md
 /.agents/
+/.codex/
