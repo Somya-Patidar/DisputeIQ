@@ -12,7 +12,7 @@ from app.config import Settings
 from app.db.base import Base
 from migrations.database import APP, MIGRATOR, DatabaseGuardError, MigrationSettings, verify_identity
 
-from .dataset import generate_dataset
+from .dataset import Dataset, generate_dataset
 from .validate import fingerprint, validate
 
 REVISION = "716314628ebb"
@@ -24,11 +24,17 @@ TABLES = Base.metadata.sorted_tables
 Rows = dict[str, list[dict[str, object]]]
 
 
-def development_rows() -> Rows:
+def approved_dataset() -> Dataset:
+    """Offline only. Verify the complete baseline before selecting development data."""
     data = generate_dataset(seed=42, **OPTIONS)
     validate(data, **OPTIONS)
     if fingerprint(data) != BASELINE:
         raise DatabaseGuardError("Generated dataset differs from the reviewed baseline.")
+    return data
+
+
+def development_rows() -> Rows:
+    data = approved_dataset()
     cases = {k: v for k, v in data.private.items() if v.partition == "development"}
     families = Counter(v.answer.scenario[0] for v in cases.values())
     if families != {"S": 128, "F": 128, "R": 144}:
