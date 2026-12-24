@@ -141,3 +141,31 @@ def _reverse(
         reversal_id=reversal.reversal_id, direction="CREDIT", amount=reversal.amount,
         posted_at=at + timedelta(minutes=2),
     ))
+
+
+def _refund(
+    rng: Random, bank: BankingRecords, at: datetime, *,
+    amount: Decimal | None = None,
+    status: Literal["PROCESSING", "POSTED", "FAILED", "ISSUER_RECEIVED"] = "POSTED",
+    matched: bool = True,
+) -> Refund:
+    """Record one refund observation. Only a posting creates a ledger credit."""
+    purchase = bank.attempts[0]
+    received = at + timedelta(minutes=1) if status in ("ISSUER_RECEIVED", "POSTED") else None
+    observed = at + timedelta(minutes=2)
+    refund = Refund(
+        refund_id=_id(rng), card_id=purchase.card_id,
+        transaction_id=purchase.transaction_id if matched else None,
+        refund_reference=_id(rng).hex, amount=purchase.amount if amount is None else amount,
+        currency=purchase.currency, status=status, initiated_at=at,
+        issuer_received_at=received, observed_at=observed,
+        failed_at=observed if status == "FAILED" else None,
+        failure_reason="Invalid routing reference" if status == "FAILED" else None,
+    )
+    bank.refunds.append(refund)
+    if status == "POSTED":
+        bank.entries.append(LedgerEntry(
+            entry_id=_id(rng), transaction_id=None, refund_id=refund.refund_id,
+            direction="CREDIT", amount=refund.amount, posted_at=observed,
+        ))
+    return refund

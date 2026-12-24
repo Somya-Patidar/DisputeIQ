@@ -6,11 +6,11 @@ from decimal import Decimal
 from random import Random
 from uuid import UUID
 
-from app.db.models import Dispute, LedgerEntry, Refund
+from app.db.models import Dispute
 
 from .common import (
     MERCHANTS, BankingRecords, CustomerStatement, ExpectedOutcome, Receipt,
-    _attempt, _id, _masters, _post, _reverse,
+    _attempt, _id, _masters, _post, _refund, _reverse,
 )
 
 
@@ -21,21 +21,6 @@ class Dataset:
     receipts: dict[UUID, tuple[Receipt, ...]] = field(default_factory=dict)
     statements: dict[UUID, tuple[CustomerStatement, ...]] = field(default_factory=dict)
     answers: dict[UUID, ExpectedOutcome] = field(default_factory=dict)
-
-
-def _refund(rng: Random, bank: BankingRecords, at: datetime) -> None:
-    purchase = bank.attempts[0]
-    refund = Refund(
-        refund_id=_id(rng), card_id=purchase.card_id, transaction_id=purchase.transaction_id,
-        refund_reference=_id(rng).hex, amount=purchase.amount, currency=purchase.currency,
-        status="POSTED", initiated_at=at, issuer_received_at=at + timedelta(minutes=1),
-        observed_at=at + timedelta(minutes=2),
-    )
-    bank.refunds.append(refund)
-    bank.entries.append(LedgerEntry(
-        entry_id=_id(rng), transaction_id=None, refund_id=refund.refund_id,
-        direction="CREDIT", amount=refund.amount, posted_at=refund.observed_at,
-    ))
 
 
 def generate_group(*, seed: int, reference_time: datetime, group: int = 0) -> Dataset:

@@ -134,15 +134,15 @@ python -W error -m pytest -q -m banking
 
 ## Synthetic purchase examples
 
-The offline generators create eight duplicate-deduction cases and eight failed-payment cases per group. The duplicate cases cover an open hold, duplicate processing, separate purchases, completed reversals and refunds, an unrecognized purchase, conflicting accounts and an existing dispute. Run this example from the repository root after installing the backend dependencies. It creates transient SQLAlchemy objects in memory and requires no database credentials.
+The offline generators create 25 cases per group across duplicate deductions (8), failed payments (8) and missing or partial refunds (9). The duplicate cases cover an open hold, duplicate processing, separate purchases, completed reversals and refunds, an unrecognized purchase, conflicting accounts and an existing dispute. Run this example from the repository root after installing the backend dependencies. It creates transient SQLAlchemy objects in memory and requires no database credentials.
 
 ```bash
 PYTHONPATH=backend backend/.venv/bin/python - <<'PY'
 from datetime import UTC, datetime
-from scripts.generation import duplicates, failed_payments
+from scripts.generation import duplicates, failed_payments, refunds
 
 cutoff = datetime(2026, 1, 10, 12, 30, tzinfo=UTC)
-for family in (duplicates, failed_payments):
+for family in (duplicates, failed_payments, refunds):
     data = family.generate_group(seed=42, reference_time=cutoff)
     print(family.__name__, len(data.banking), sum(len(b.entries) for b in data.banking.values()))
 PY
@@ -156,7 +156,11 @@ The failed-payment generator separates `banking`, `evidence`, `policies` and pri
 
 **Synthetic timing convention.** For recovery tests only, the clock starts at the original debit posting and runs for 24 elapsed hours. The fixture is overdue strictly after that instant. This exercises cases before, at and after the boundary. It makes no claim about RBI, Visa or bank requirements.
 
-The rollback-only test exercises all 16 cases on `disputeiq_test`. From the repository root with the backend environment active, run `python -W error -m pytest -q -m banking backend/tests/integration/test_generated_records.py`.
+Refund fixtures keep receipts, merchant messages and customer statements separate from banking records, synthetic policy inputs and private answers. A merchant promise can exist without a bank refund. Processing, failure and issuer receipt can all occur before any ledger credit. The processing fixture uses a **synthetic 12-hour window** from initiation, inclusive at both ends, solely for boundary tests.
+
+For partial refunds, subtract distinct attributable ledger credits from the approved refund amount. Two equal credits with different entry IDs both count. A repeated observation of one entry counts once. The unmatched case keeps a posted card credit separate from the purchase until its reference can be resolved. Conflicting claims leave entitlement unknown. A full reversal restores the debit without creating a merchant refund.
+
+The rollback-only test exercises all 25 cases on `disputeiq_test`. From the repository root with the backend environment active, run `python -W error -m pytest -q -m banking backend/tests/integration/test_generated_records.py`.
 
 ## Backend tests
 

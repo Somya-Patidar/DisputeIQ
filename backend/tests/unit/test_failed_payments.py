@@ -7,7 +7,7 @@ from uuid import UUID
 import pytest
 from sqlalchemy import inspect
 
-from scripts.generation import duplicates, failed_payments
+from scripts.generation import duplicates, failed_payments, refunds
 from scripts.generation.common import BankingRecords, CustomerStatement, Receipt
 from scripts.generation.failed_payments import CommunicationFailure, MerchantObservation
 
@@ -53,10 +53,20 @@ def test_independent_identifiers_and_duplicate_compatibility() -> None:
     ids = []
     references = []
     for group in (0, 1):
-        for family in (duplicates, failed_payments):
+        for family in (duplicates, failed_payments, refunds):
             data = family.generate_group(seed=42, group=group, reference_time=CUTOFF)
-            assert len(data.banking) == 8
+            assert len(data.banking) == (9 if family is refunds else 8)
             ids.extend(data.banking)
+            if family is refunds:
+                # Include the unmatched external reference, excluding intentional
+                # copies of references already present on banking records.
+                for key, evidence in data.evidence.items():
+                    bank_refs = {r.refund_reference for r in data.banking[key].refunds}
+                    references.extend(
+                        msg.refund_reference for msg in evidence
+                        if isinstance(msg, refunds.MerchantMessage) and msg.refund_reference
+                        and msg.refund_reference not in bank_refs
+                    )
             for bank in data.banking.values():
                 for row in rows(bank):
                     pk, = inspect(row).mapper.primary_key
@@ -72,6 +82,12 @@ def test_independent_identifiers_and_duplicate_compatibility() -> None:
     assert len(references) == len(set(references))
 
     # Fixed pre-extraction fixture identities for the original duplicate generator.
+    failed = failed_payments.generate_group(seed=42, reference_time=CUTOFF)
+    assert {a.scenario: key.hex[:8] for key, a in failed.answers.items()} == {
+        "F1": "a77ce123", "F2": "6843c56b", "F3": "d4731a02", "F4": "800befdb",
+        "F5": "95fb17ce", "F6": "16dee1cd", "F7": "1e9eda47", "F8": "e42e4a53",
+    }
+    assert {b.attempts[0].amount for b in failed.banking.values()} == {Decimal("4760.37")}
     original = duplicates.generate_group(seed=42, reference_time=CUTOFF)
     assert {a.scenario: key.hex[:8] for key, a in original.answers.items()} == {
         "S1": "d111491d", "S2": "d7105dc2", "S3": "7ac4de29", "S4": "1e347e66",
