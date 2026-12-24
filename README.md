@@ -2,7 +2,7 @@
 
 DisputeIQ is a simulated tool for issuing-bank employees investigating domestic Indian Visa debit card purchases at points of sale and online.
 
-**M0 complete. M1 in progress.** The frontend and backend run independently. The investigation dashboard and case workflows are planned.
+**M0 and M1 complete.** The frontend and backend run independently. The investigation dashboard and case workflows are planned.
 
 ## What works today
 
@@ -12,6 +12,7 @@ DisputeIQ is a simulated tool for issuing-bank employees investigating domestic 
 | Backend | FastAPI serves `GET /health` independently of database configuration and availability. |
 | Database | SQLAlchemy and Psycopg 3 provide pooled PostgreSQL connections. Opt-in tests verify the development database, application role, pgvector and connection release. |
 | Banking models | Ten SQLAlchemy mappings and an initial Alembic migration. PostgreSQL constraints, runtime permissions and a migration round-trip were verified on `disputeiq_test`. Both local databases were verified at revision `716314628ebb`. |
+| Synthetic data | Deterministic generation, validation and transactional development loading. Read-only verification matched 13,414 rows and all 400 development cases reconciled across 25 scenarios. |
 
 ## Run locally
 
@@ -132,35 +133,18 @@ python -m alembic -x target=test upgrade head
 python -W error -m pytest -q -m banking
 ```
 
-## Synthetic purchase examples
+## Synthetic banking data
 
-The offline generators create 25 cases per group across duplicate deductions (8), failed payments (8) and missing or partial refunds (9). The duplicate cases cover an open hold, duplicate processing, separate purchases, completed reversals and refunds, an unrecognized purchase, conflicting accounts and an existing dispute. Run this example from the repository root after installing the backend dependencies. It creates transient SQLAlchemy objects in memory and requires no database credentials.
+The ten tables model domestic INR purchases on synthetic Visa debit cards. Each transaction represents one payment attempt. The schema preserves repeated processing and separate corrective postings.
 
-```bash
-PYTHONPATH=backend backend/.venv/bin/python - <<'PY'
-from datetime import UTC, datetime
-from scripts.generation import duplicates, failed_payments, refunds
+| Tables | What they record |
+| --- | --- |
+| `customers`, `cards`, `merchants` | Synthetic identities, masked card suffixes and a shared merchant catalog |
+| `transactions`, `authorizations`, `clearing_records` | Attempts, authorization holds and capture evidence |
+| `ledger_entries`, `reversals`, `refunds` | Actual postings, hold releases, debit corrections and merchant refunds |
+| `disputes` | Existing formal disputes linked to payment attempts |
 
-cutoff = datetime(2026, 1, 10, 12, 30, tzinfo=UTC)
-for family in (duplicates, failed_payments, refunds):
-    data = family.generate_group(seed=42, reference_time=cutoff)
-    print(family.__name__, len(data.banking), sum(len(b.entries) for b in data.banking.values()))
-PY
-```
-
-The example prints case and ledger entry counts for each family. Replay a set using the same seed, timezone-aware reference time and group number. Increment `group` for an independent set. The families use separate random streams. Opaque case IDs link banking records to external evidence. Keep the answer mapping and the complete generator output private to offline evaluation.
-
-Both corrected cases preserve the two original debits. One credit follows a clearing reversal and the other follows a refund. Net deduction subtracts each posted credit once. Holds remain separate. When the customer denies a purchase or gives conflicting accounts without receipts, the total purchase obligation and excess remain unknown. The existing dispute has an active status and no assumed deadline.
-
-The failed-payment generator separates `banking`, `evidence`, `policies` and private `answers`. Its fixtures cover uncaptured holds, a terminal timeout after approval, a debit without merchant confirmation, completed and pending reversals, overdue recovery, failed fulfilment after payment and a successful retry of one order. Only posted credits restore funds. A merchant fulfilment failure and an unavailable confirmation are distinct observations.
-
-**Synthetic timing convention.** For recovery tests only, the clock starts at the original debit posting and runs for 24 elapsed hours. The fixture is overdue strictly after that instant. This exercises cases before, at and after the boundary. It makes no claim about RBI, Visa or bank requirements.
-
-Refund fixtures keep receipts, merchant messages and customer statements separate from banking records, synthetic policy inputs and private answers. A merchant promise can exist without a bank refund. Processing, failure and issuer receipt can all occur before any ledger credit. The processing fixture uses a **synthetic 12-hour window** from initiation, inclusive at both ends, solely for boundary tests.
-
-For partial refunds, subtract distinct attributable ledger credits from the approved refund amount. Two equal credits with different entry IDs both count. A repeated observation of one entry counts once. The unmatched case keeps a posted card credit separate from the purchase until its reference can be resolved. Conflicting claims leave entitlement unknown. A full reversal restores the debit without creating a merchant refund.
-
-The rollback-only test exercises all 25 cases on `disputeiq_test`. From the repository root with the backend environment active, run `python -W error -m pytest -q -m banking backend/tests/integration/test_generated_records.py`.
+Count each posting once by entry ID. Holds stay separate from debits. Follow refund credits through the refund record. An unmatched card credit leaves purchase attribution unknown. Partial refund calculations use the verified entitlement. The 24-hour recovery and 12-hour refund processing windows are synthetic test inputs only.
 
 ### Generate and validate 500 primary cases
 
@@ -172,13 +156,16 @@ PYTHONPATH=backend backend/.venv/bin/python -W error -m scripts.generation.valid
     --cases-per-scenario 20 --history-min 3 --history-max 10
 ```
 
-The default run creates 160 duplicate cases, 160 failed payments and 180 refund cases. Each scenario contributes 16 development and four held-out cases. These synthetic partitions support development and future evaluation only. Reserve held-out answers for evaluation. The 100 supporting and safety cases are deferred.
+| Complaint family | Scenarios | Development | Held out | Total |
+| --- | ---: | ---: | ---: | ---: |
+| Duplicate deductions | 8 | 128 | 32 | 160 |
+| Failed payments | 8 | 128 | 32 | 160 |
+| Missing or partial refunds | 9 | 144 | 36 | 180 |
+| **Total** | **25** | **400** | **100** | **500** |
 
-Use `scripts.generation.dataset.generate_dataset` with the same named arguments (using underscores and an aware Python datetime) for in-memory access. Each group represents one independent underlying case. Separate random streams assign groups to partitions before varying the records or complaint. Resizing preserves the assignment of retained groups. For other sizes, the held-out count per scenario is the nearest integer to one fifth, with the remainder in development. Keep any future paraphrases with their original group.
+Each scenario contributes 16 development and four held-out cases. The full dataset contains 16,860 banking records. Development includes 488 primary payment attempts and 2,563 background purchases. Only merchants are shared across partitions. Keep related variations in the same partition and reserve held-out answers for evaluation. A further 100 supporting and safety cases are planned.
 
-The `banking` tables mix primary and ordinary purchase history in shuffled order. The two partitions share a merchant catalog. They have distinct customers, cards and financial events. The `complaints` collection holds customer text and external evidence. Synthetic timing inputs live in `policies`. Only offline evaluation should see `private`, which contains group membership, target transaction IDs and expected outcomes. Never pass the whole dataset to a model or expose it through a banking tool.
-
-The validator checks identifier uniqueness, linked records, time ordering, monetary precision and target totals separately from history. Synthetic patterns remain possible shortcuts. Examples include the small merchant and name pools, limited complaint wording, required evidence shapes, and five-paise purchase increments in refund fixtures. The split tests new cases from the same generators. It cannot measure performance on real complaints.
+The validator checks financial totals, timestamps, references and case isolation. Limited names, merchants, wording, evidence formats, timing and five-paise refund purchase increments can provide shortcuts. Both partitions come from the same simulator. They cannot establish real-world performance.
 
 After completing the isolated database setup above, use this separate optional command to verify all 500 cases in one rollback-only savepoint. The regular integration test uses two cases per scenario. Both require empty test tables and verify that they are empty again after rollback.
 
@@ -191,24 +178,27 @@ DISPUTEIQ_TEST_CASES_PER_SCENARIO=20 backend/.venv/bin/python -W error -m pytest
 
 Use the locked Python 3.12 environment and the local database settings above. Both URLs must specify `127.0.0.1:5432`, database `disputeiq` and no query parameters. The loader requires the ten banking tables in `public` at revision `716314628ebb`. On a freshly provisioned empty development database, first run `python -m alembic upgrade head` from `backend/` with its environment active. This applies the schema permanently. Test migrations use the separate test selector described above.
 
-Run these commands from the repository root, one at a time. Check the dry run before making a permanent change.
+From the repository root, run the read-only checks below. On a populated baseline both should report an exact match. On an empty database the preflight reports ten empty tables and verification fails until provisioned.
 
 ```bash
 # Read-only preflight as disputeiq_migrator
 PYTHONPATH=backend backend/.venv/bin/python -W error -m scripts.generation.load
 
-# Explicit permanent development load as disputeiq_migrator
-PYTHONPATH=backend backend/.venv/bin/python -W error -m scripts.generation.load --apply
-
 # Separate read-only comparison as disputeiq_app
 PYTHONPATH=backend backend/.venv/bin/python -W error -m scripts.generation.load --verify
 ```
 
+**One-time population.** Only after checking the empty development database, run the following command to commit the development partition. Then rerun `--verify`.
+
+```bash
+PYTHONPATH=backend backend/.venv/bin/python -W error -m scripts.generation.load --apply
+```
+
 The migrator uses `MIGRATION_DATABASE_URL` and owns the tables. The verifier uses `DATABASE_URL` and needs only runtime read access. It compares every mapped value and checks ledger and hold totals. Only the migrator checks the Alembic version because the runtime role has no version-table access.
 
-The loader validates the full 500-case baseline from the generation command above and pins its fingerprint. Expect 400 development customers (128 duplicate, 128 failed payment and 144 refund cases) and 13,414 banking rows including history and the shared merchant catalog. All 100 held-out customers and their records stay offline. The loader takes nonblocking table locks before checking for existing rows in apply mode. It inserts into completely empty tables in one transaction. An exact match skips insertion. Partial or conflicting data, a busy writer or baseline drift stops the load. Inspect discrepancies before retrying. There is no reset or overwrite mode.
+The loader validates the full 500-case baseline from the generation command above and pins its fingerprint. It persists only development banking rows. The loader takes nonblocking table locks before checking for existing rows in apply mode. It inserts into completely empty tables in one transaction. An exact match skips insertion. Partial or conflicting data, a busy writer or baseline drift stops the load. Inspect discrepancies before retrying. There is no reset or overwrite mode.
 
-To reconstruct associations offline, call `generate_dataset(seed=42, **OPTIONS)` with `OPTIONS` from `scripts.generation.load` and the same generator version. Check the fingerprint against `BASELINE`. For each development key in `data.private`, use `data.complaints[key].customer_id` to find the persisted customer. The same key retrieves external evidence on the complaint and optional `data.policies.get(key)`. Keep private answers, partition membership and target IDs outside runtime inputs. Only mapped banking fields are inserted.
+To reconstruct associations offline, call `generate_dataset(seed=42, **OPTIONS)` with `OPTIONS` from `scripts.generation.load` and the same generator version. Check the fingerprint against `BASELINE`. For each development key in `data.private`, use `data.complaints[key].customer_id` to find the persisted customer. The same key retrieves external evidence on the complaint and optional `data.policies.get(key)`. Keep private answers, partition membership and target IDs outside runtime inputs. Never pass the complete dataset to a model or banking tool. Only mapped banking fields are inserted.
 
 For the isolated loader tests, run `backend/.venv/bin/python -W error -m pytest -q -m banking backend/tests/integration/test_load.py` from the root. They require empty migrated test tables and roll back every fixture.
 
