@@ -8,13 +8,27 @@ from sqlalchemy.orm import Session
 from app.db.base import Base
 from app.db.models import LedgerEntry
 from migrations.database import MIGRATOR, guarded_connection
-from scripts.generation.duplicates import generate_group
+from scripts.generation import duplicates, failed_payments
+from scripts.generation.common import BankingRecords
 
 pytestmark = [pytest.mark.integration, pytest.mark.banking]
 
 
+def insert_case(session: Session, bank: BankingRecords) -> None:
+    # The models have no relationship writers. Flush parents first.
+    for row in (
+        bank.customer, bank.card, bank.merchant, *bank.attempts,
+        *bank.authorizations, *bank.clearings, *bank.reversals,
+        *bank.refunds, *bank.disputes, *bank.entries,
+    ):
+        session.add(row)
+        session.flush()
+
+
 def test_generated_rows_round_trip_in_savepoint() -> None:
-    data = generate_group(seed=42, reference_time=datetime(2026, 1, 10, 12, 30, tzinfo=UTC))
+    cutoff = datetime(2026, 1, 10, 12, 30, tzinfo=UTC)
+    data = duplicates.generate_group(seed=42, reference_time=cutoff)
+    failed = failed_payments.generate_group(seed=42, reference_time=cutoff)
     with guarded_connection(MIGRATOR, test=True) as connection:
         revision = connection.scalars(text("SELECT version_num FROM public.alembic_version"))
         assert revision.all() == ["716314628ebb"]
@@ -29,14 +43,7 @@ def test_generated_rows_round_trip_in_savepoint() -> None:
         # its savepoint. The outer connection also closes without a commit.
         with Session(connection, join_transaction_mode="create_savepoint") as session:
             for bank in data.banking.values():
-                # The models have no relationship writers. Flush parents first.
-                for row in (
-                    bank.customer, bank.card, bank.merchant, *bank.attempts,
-                    *bank.authorizations, *bank.clearings, *bank.reversals,
-                    *bank.refunds, *bank.disputes, *bank.entries,
-                ):
-                    session.add(row)
-                    session.flush()
+                insert_case(session, bank)
             assert {name: session.scalar(query) for name, query in counts.items()} == {
                 "customers": 8, "cards": 8, "merchants": 8, "transactions": 12,
                 "authorizations": 12, "clearing_records": 15, "ledger_entries": 17,
@@ -60,5 +67,27 @@ def test_generated_rows_round_trip_in_savepoint() -> None:
             assert session.scalar(select(func.sum(LedgerEntry.amount)).where(
                 LedgerEntry.entry_id.in_(original)
             )) == 5 * unit
+
+            # Both families coexist in the same savepoint, including shared tables.
+            for bank in failed.banking.values():
+                insert_case(session, bank)
+            assert {name: session.scalar(query) for name, query in counts.items()} == {
+                "customers": 16, "cards": 16, "merchants": 16, "transactions": 21,
+                "authorizations": 21, "clearing_records": 22, "ledger_entries": 25,
+                "refunds": 1, "reversals": 4, "disputes": 1,
+            }
+            for key, bank in failed.banking.items():
+                scenario = failed.answers[key].scenario
+                amount = bank.attempts[0].amount
+                gross, restored = session.execute(text("""
+                    SELECT coalesce(sum(e.amount) FILTER (WHERE e.direction = 'DEBIT'), 0),
+                           coalesce(sum(e.amount) FILTER (WHERE e.direction = 'CREDIT'), 0)
+                    FROM transactions t
+                    LEFT JOIN ledger_entries e ON e.transaction_id = t.transaction_id
+                    WHERE t.card_id = :card
+                """), {"card": bank.card.card_id}).one()
+                attempts_posted = 0 if scenario in ("F1", "F2") else 2 if scenario == "F8" else 1
+                assert gross == attempts_posted * amount
+                assert restored == (amount if scenario == "F4" else 0)
         for query in counts.values():
             assert connection.scalar(query) == 0

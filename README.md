@@ -134,24 +134,29 @@ python -W error -m pytest -q -m banking
 
 ## Synthetic purchase examples
 
-The offline generator creates eight duplicate-deduction cases per group. These cover an open hold, duplicate processing, separate purchases, completed reversals and refunds, an unrecognized purchase, conflicting accounts and an existing dispute. Run this example from the repository root after installing the backend dependencies. It creates transient SQLAlchemy objects in memory and requires no database credentials.
+The offline generators create eight duplicate-deduction cases and eight failed-payment cases per group. The duplicate cases cover an open hold, duplicate processing, separate purchases, completed reversals and refunds, an unrecognized purchase, conflicting accounts and an existing dispute. Run this example from the repository root after installing the backend dependencies. It creates transient SQLAlchemy objects in memory and requires no database credentials.
 
 ```bash
 PYTHONPATH=backend backend/.venv/bin/python - <<'PY'
 from datetime import UTC, datetime
-from scripts.generation.duplicates import generate_group
+from scripts.generation import duplicates, failed_payments
 
-data = generate_group(seed=42, reference_time=datetime(2026, 1, 10, 12, 30, tzinfo=UTC))
-for key, bank in data.banking.items():
-    print(len(bank.attempts), len(bank.entries), len(data.receipts[key]), len(data.statements[key]))
+cutoff = datetime(2026, 1, 10, 12, 30, tzinfo=UTC)
+for family in (duplicates, failed_payments):
+    data = family.generate_group(seed=42, reference_time=cutoff)
+    print(family.__name__, len(data.banking), sum(len(b.entries) for b in data.banking.values()))
 PY
 ```
 
-Use the same seed, timezone-aware reference time and group number to replay all eight cases. Increment `group` for an independent set. The example prints counts of attempts, ledger entries, merchant receipts and customer statements. The three collections of bank records, receipts and statements share opaque case IDs. Keep the answer mapping and the complete generator output private to offline evaluation.
+The example prints case and ledger entry counts for each family. Replay a set using the same seed, timezone-aware reference time and group number. Increment `group` for an independent set. The families use separate random streams. Opaque case IDs link banking records to external evidence. Keep the answer mapping and the complete generator output private to offline evaluation.
 
 Both corrected cases preserve the two original debits. One credit follows a clearing reversal and the other follows a refund. Net deduction subtracts each posted credit once. Holds remain separate. When the customer denies a purchase or gives conflicting accounts without receipts, the total purchase obligation and excess remain unknown. The existing dispute has an active status and no assumed deadline.
 
-The rollback-only test exercises all eight cases on `disputeiq_test`. From the repository root with the backend environment active, run `python -W error -m pytest -q -m banking backend/tests/integration/test_generated_records.py`.
+The failed-payment generator separates `banking`, `evidence`, `policies` and private `answers`. Its fixtures cover uncaptured holds, a terminal timeout after approval, a debit without merchant confirmation, completed and pending reversals, overdue recovery, failed fulfilment after payment and a successful retry of one order. Only posted credits restore funds. A merchant fulfilment failure and an unavailable confirmation are distinct observations.
+
+**Synthetic timing convention.** For recovery tests only, the clock starts at the original debit posting and runs for 24 elapsed hours. The fixture is overdue strictly after that instant. This exercises cases before, at and after the boundary. It makes no claim about RBI, Visa or bank requirements.
+
+The rollback-only test exercises all 16 cases on `disputeiq_test`. From the repository root with the backend environment active, run `python -W error -m pytest -q -m banking backend/tests/integration/test_generated_records.py`.
 
 ## Backend tests
 
