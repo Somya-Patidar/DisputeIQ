@@ -46,12 +46,19 @@ pip-tools==7.7.0
     # via disputeiq (pyproject.toml)
 pluggy==1.7.0
     # via pytest
+psycopg==3.3.11
+    # via disputeiq (pyproject.toml)
+psycopg-binary==3.3.11
+    # via psycopg
 pydantic==2.14.4
     # via
     #   disputeiq (pyproject.toml)
     #   fastapi
+    #   pydantic-settings
 pydantic-core==2.50.5
     # via pydantic
+pydantic-settings==2.16.4
+    # via disputeiq (pyproject.toml)
 pygments==2.21.1
     # via pytest
 pyproject-hooks==1.3.3
@@ -59,6 +66,10 @@ pyproject-hooks==1.3.3
     #   build
     #   pip-tools
 pytest==9.2.0
+    # via disputeiq (pyproject.toml)
+python-dotenv==1.2.4
+    # via pydantic-settings
+sqlalchemy==2.1.10
     # via disputeiq (pyproject.toml)
 starlette==1.11.2
     # via fastapi
@@ -72,14 +83,18 @@ typing-extensions==4.16.0
     #   fastapi
     #   httpx2
     #   opentelemetry-api
+    #   psycopg
     #   pydantic
     #   pydantic-core
+    #   pydantic-settings
+    #   sqlalchemy
     #   starlette
     #   typing-inspection
 typing-inspection==0.4.5
     # via
     #   fastapi
     #   pydantic
+    #   pydantic-settings
 uvicorn==0.58.0
     # via disputeiq (pyproject.toml)
 wheel==0.48.0
