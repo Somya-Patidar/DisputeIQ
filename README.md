@@ -11,7 +11,7 @@ DisputeIQ is a simulated tool for issuing-bank employees investigating domestic 
 | Frontend | A responsive React and TypeScript shell built with Vite, Tailwind CSS and shadcn/ui. It makes no backend requests. |
 | Backend | FastAPI serves `GET /health` independently of database configuration and availability. |
 | Database | SQLAlchemy and Psycopg 3 provide pooled PostgreSQL connections. Opt-in tests verify the development database, application role, pgvector and connection release. |
-| Banking models | Ten SQLAlchemy mappings define the banking schema. Unit tests inspect metadata and compile PostgreSQL DDL offline. Migrations, live constraint tests and synthetic records are pending. |
+| Banking models | Ten SQLAlchemy mappings define the banking schema. Unit tests inspect metadata and compile PostgreSQL DDL offline. The initial Alembic revision was generated and reviewed offline. Applying it, testing live constraints and loading synthetic records remain pending. |
 
 ## Run locally
 
@@ -79,6 +79,33 @@ except Exception:
 PY
 ```
 
+## Banking migrations
+
+The backend lockfile includes Alembic. Revision `716314628ebb` defines ten banking tables. It grants `disputeiq_app` only `SELECT` on those tables. Its downgrade revokes that grant before dropping the tables. PostgreSQL extension management stays with the administrator.
+
+From the repository root, inspect the revision and render both directions without a database or credentials. Keep `--sql` on both commands to prevent execution.
+
+```bash
+cd backend
+source .venv/bin/activate
+python -m alembic history
+python -m alembic heads
+python -m alembic upgrade head --sql
+python -m alembic downgrade 716314628ebb:base --sql
+```
+
+For online schema comparison, have an administrator provision a separate `disputeiq_migrator` login with `CONNECT` on `disputeiq` and `USAGE` and `CREATE` on the `public` schema. Use `public` as its current schema. This role will own migration-managed objects. Keep the runtime role separate and restricted.
+
+Set `MIGRATION_DATABASE_URL=` in the ignored repository-root `.env.migrations` file (mode `600`). Supply the migrator's SQLAlchemy URL using the `postgresql+psycopg` driver and percent-encode special characters in credentials. An exported `MIGRATION_DATABASE_URL` takes precedence. Alembic never falls back to the application's `DATABASE_URL`.
+
+The initial revision already exists. For a **future model change**, use an isolated development database at the existing migration head. From `backend/` with the virtual environment active, generate a candidate revision with a descriptive message.
+
+```bash
+PGOPTIONS='-c default_transaction_read_only=on' python -m alembic revision --autogenerate -m "describe the schema change"
+```
+
+Review both directions and the offline SQL before applying any revision. Autogeneration filters out tables absent from the model metadata. Review renames and removals manually, and add explicit table grants and matching revocations where required.
+
 ## Backend tests
 
 Activate the virtual environment with `source backend/.venv/bin/activate` from the repository root or `source .venv/bin/activate` from `backend/`. Both directories use the same `pytest.ini`.
@@ -135,7 +162,7 @@ flowchart TD
 
 The investigation service will coordinate evidence gathering and persistence. A bounded LangGraph agent will select evidence requests. Python rules will determine eligibility, and authorized handlers will recheck approvals before executing simulated actions.
 
-The planned stack includes Alembic for migrations, LangChain integrations for Gemini and Groq, and hybrid retrieval using pypdf, local BGE embeddings, pgvector, BM25 and reciprocal rank fusion.
+The planned stack includes LangChain integrations for Gemini and Groq and hybrid retrieval using pypdf, local BGE embeddings, pgvector, BM25 and reciprocal rank fusion.
 
 ### Roadmap and evaluation
 

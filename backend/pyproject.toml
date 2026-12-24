@@ -13,6 +13,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = [
+    "alembic>=1.16,<2",
     "pytest>=8.3,<10",
     "httpx2>=2.0,<3",
     "pip-tools>=7.5,<8",
