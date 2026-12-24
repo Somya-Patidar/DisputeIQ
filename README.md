@@ -11,7 +11,7 @@ DisputeIQ is a simulated tool for issuing-bank employees investigating domestic 
 | Frontend | A responsive React and TypeScript shell built with Vite, Tailwind CSS and shadcn/ui. It makes no backend requests. |
 | Backend | FastAPI serves `GET /health` independently of database configuration and availability. |
 | Database | SQLAlchemy and Psycopg 3 provide pooled PostgreSQL connections. Opt-in tests verify the development database, application role, pgvector and connection release. |
-| Banking models | Ten SQLAlchemy mappings and an initial Alembic migration. PostgreSQL constraints, runtime permissions and a migration round-trip were verified on `disputeiq_test`. The development database remains unmigrated. |
+| Banking models | Ten SQLAlchemy mappings and an initial Alembic migration. PostgreSQL constraints, runtime permissions and a migration round-trip were verified on `disputeiq_test`. Both local databases were verified at revision `716314628ebb`. |
 
 ## Run locally
 
@@ -131,6 +131,23 @@ python -m alembic -x target=test current
 python -m alembic -x target=test upgrade head
 python -W error -m pytest -q -m banking
 ```
+
+## Synthetic purchase examples
+
+The offline generator covers a posted debit with an open hold, duplicate downstream processing and two separate purchases. Run this example from the repository root after installing the backend dependencies. It creates transient SQLAlchemy objects in memory and requires no database credentials.
+
+```bash
+PYTHONPATH=backend backend/.venv/bin/python - <<'PY'
+from datetime import UTC, datetime
+from scripts.generation.duplicates import generate_group
+
+data = generate_group(seed=42, reference_time=datetime(2026, 1, 10, 12, 30, tzinfo=UTC))
+for key, bank in data.banking.items():
+    print(len(bank.attempts), len(bank.entries), len(data.receipts[key]))
+PY
+```
+
+Use the same seed, timezone-aware reference time and group number to replay a trio. Increment `group` for independent cases. The banking records and merchant receipts are separate collections. Keep the answer mapping and the complete generator output private to offline evaluation.
 
 ## Backend tests
 
