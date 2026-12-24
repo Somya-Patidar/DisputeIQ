@@ -162,6 +162,56 @@ For partial refunds, subtract distinct attributable ledger credits from the appr
 
 The rollback-only test exercises all 25 cases on `disputeiq_test`. From the repository root with the backend environment active, run `python -W error -m pytest -q -m banking backend/tests/integration/test_generated_records.py`.
 
+### Generate and validate 500 primary cases
+
+From the repository root, run the offline validator using the backend environment. It builds the dataset in memory, checks each case, prints aggregate counts and resource measurements, and exits without writing files or opening a database connection.
+
+```bash
+PYTHONPATH=backend backend/.venv/bin/python -W error -m scripts.generation.validate \
+    --seed 42 --reference-time 2026-01-10T12:30:00+00:00 \
+    --cases-per-scenario 20 --history-min 3 --history-max 10
+```
+
+The default run creates 160 duplicate cases, 160 failed payments and 180 refund cases. Each scenario contributes 16 development and four held-out cases. These synthetic partitions support development and future evaluation only. Reserve held-out answers for evaluation. The 100 supporting and safety cases are deferred.
+
+Use `scripts.generation.dataset.generate_dataset` with the same named arguments (using underscores and an aware Python datetime) for in-memory access. Each group represents one independent underlying case. Separate random streams assign groups to partitions before varying the records or complaint. Resizing preserves the assignment of retained groups. For other sizes, the held-out count per scenario is the nearest integer to one fifth, with the remainder in development. Keep any future paraphrases with their original group.
+
+The `banking` tables mix primary and ordinary purchase history in shuffled order. The two partitions share a merchant catalog. They have distinct customers, cards and financial events. The `complaints` collection holds customer text and external evidence. Synthetic timing inputs live in `policies`. Only offline evaluation should see `private`, which contains group membership, target transaction IDs and expected outcomes. Never pass the whole dataset to a model or expose it through a banking tool.
+
+The validator checks identifier uniqueness, linked records, time ordering, monetary precision and target totals separately from history. Synthetic patterns remain possible shortcuts. Examples include the small merchant and name pools, limited complaint wording, required evidence shapes, and five-paise purchase increments in refund fixtures. The split tests new cases from the same generators. It cannot measure performance on real complaints.
+
+After completing the isolated database setup above, use this separate optional command to verify all 500 cases in one rollback-only savepoint. The regular integration test uses two cases per scenario. Both require empty test tables and verify that they are empty again after rollback.
+
+```bash
+DISPUTEIQ_TEST_CASES_PER_SCENARIO=20 backend/.venv/bin/python -W error -m pytest \
+    -q -m banking backend/tests/integration/test_scaled_dataset.py
+```
+
+### Populate and verify local development banking data
+
+Use the locked Python 3.12 environment and the local database settings above. Both URLs must specify `127.0.0.1:5432`, database `disputeiq` and no query parameters. The loader requires the ten banking tables in `public` at revision `716314628ebb`. On a freshly provisioned empty development database, first run `python -m alembic upgrade head` from `backend/` with its environment active. This applies the schema permanently. Test migrations use the separate test selector described above.
+
+Run these commands from the repository root, one at a time. Check the dry run before making a permanent change.
+
+```bash
+# Read-only preflight as disputeiq_migrator
+PYTHONPATH=backend backend/.venv/bin/python -W error -m scripts.generation.load
+
+# Explicit permanent development load as disputeiq_migrator
+PYTHONPATH=backend backend/.venv/bin/python -W error -m scripts.generation.load --apply
+
+# Separate read-only comparison as disputeiq_app
+PYTHONPATH=backend backend/.venv/bin/python -W error -m scripts.generation.load --verify
+```
+
+The migrator uses `MIGRATION_DATABASE_URL` and owns the tables. The verifier uses `DATABASE_URL` and needs only runtime read access. It compares every mapped value and checks ledger and hold totals. Only the migrator checks the Alembic version because the runtime role has no version-table access.
+
+The loader validates the full 500-case baseline from the generation command above and pins its fingerprint. Expect 400 development customers (128 duplicate, 128 failed payment and 144 refund cases) and 13,414 banking rows including history and the shared merchant catalog. All 100 held-out customers and their records stay offline. The loader takes nonblocking table locks before checking for existing rows in apply mode. It inserts into completely empty tables in one transaction. An exact match skips insertion. Partial or conflicting data, a busy writer or baseline drift stops the load. Inspect discrepancies before retrying. There is no reset or overwrite mode.
+
+To reconstruct associations offline, call `generate_dataset(seed=42, **OPTIONS)` with `OPTIONS` from `scripts.generation.load` and the same generator version. Check the fingerprint against `BASELINE`. For each development key in `data.private`, use `data.complaints[key].customer_id` to find the persisted customer. The same key retrieves external evidence on the complaint and optional `data.policies.get(key)`. Keep private answers, partition membership and target IDs outside runtime inputs. Only mapped banking fields are inserted.
+
+For the isolated loader tests, run `backend/.venv/bin/python -W error -m pytest -q -m banking backend/tests/integration/test_load.py` from the root. They require empty migrated test tables and roll back every fixture.
+
 ## Backend tests
 
 Activate the virtual environment with `source backend/.venv/bin/activate` from the repository root or `source .venv/bin/activate` from `backend/`. Both directories use the same `pytest.ini`.
@@ -224,7 +274,7 @@ The planned stack includes LangChain integrations for Gemini and Groq and hybrid
 
 ### Roadmap and evaluation
 
-M1 will introduce linked synthetic banking records. M2 will connect the dashboard and backend for one end-to-end investigation. M3–M6 will extend scenario coverage, policy retrieval and approval handling. M7 and M8 will focus on reliability, evaluation and a reproducible demo.
+M1 provides linked synthetic banking records. M2 will connect the dashboard and backend for one end-to-end investigation. M3–M6 will extend scenario coverage, policy retrieval and approval handling. M7 and M8 will focus on reliability, evaluation and a reproducible demo.
 
 The evaluation plan covers 25 scenarios plus safety and fallback cases. Planned measures include task success, retrieval Recall@5 and MRR, and counts of unsafe or duplicate writes.
 
