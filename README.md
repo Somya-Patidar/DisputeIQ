@@ -134,7 +134,7 @@ python -W error -m pytest -q -m banking
 
 ## Synthetic purchase examples
 
-The offline generator covers a posted debit with an open hold, duplicate downstream processing and two separate purchases. Run this example from the repository root after installing the backend dependencies. It creates transient SQLAlchemy objects in memory and requires no database credentials.
+The offline generator creates eight duplicate-deduction cases per group. These cover an open hold, duplicate processing, separate purchases, completed reversals and refunds, an unrecognized purchase, conflicting accounts and an existing dispute. Run this example from the repository root after installing the backend dependencies. It creates transient SQLAlchemy objects in memory and requires no database credentials.
 
 ```bash
 PYTHONPATH=backend backend/.venv/bin/python - <<'PY'
@@ -143,11 +143,15 @@ from scripts.generation.duplicates import generate_group
 
 data = generate_group(seed=42, reference_time=datetime(2026, 1, 10, 12, 30, tzinfo=UTC))
 for key, bank in data.banking.items():
-    print(len(bank.attempts), len(bank.entries), len(data.receipts[key]))
+    print(len(bank.attempts), len(bank.entries), len(data.receipts[key]), len(data.statements[key]))
 PY
 ```
 
-Use the same seed, timezone-aware reference time and group number to replay a trio. Increment `group` for independent cases. The banking records and merchant receipts are separate collections. Keep the answer mapping and the complete generator output private to offline evaluation.
+Use the same seed, timezone-aware reference time and group number to replay all eight cases. Increment `group` for an independent set. The example prints counts of attempts, ledger entries, merchant receipts and customer statements. The three collections of bank records, receipts and statements share opaque case IDs. Keep the answer mapping and the complete generator output private to offline evaluation.
+
+Both corrected cases preserve the two original debits. One credit follows a clearing reversal and the other follows a refund. Net deduction subtracts each posted credit once. Holds remain separate. When the customer denies a purchase or gives conflicting accounts without receipts, the total purchase obligation and excess remain unknown. The existing dispute has an active status and no assumed deadline.
+
+The rollback-only test exercises all eight cases on `disputeiq_test`. From the repository root with the backend environment active, run `python -W error -m pytest -q -m banking backend/tests/integration/test_generated_records.py`.
 
 ## Backend tests
 
