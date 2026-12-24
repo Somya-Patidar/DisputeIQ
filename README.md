@@ -1,14 +1,110 @@
 # DisputeIQ
 
-An investigation assistant for issuing-bank employees handling domestic Indian Visa debit card purchases at points of sale and online.
+DisputeIQ is a simulated tool for issuing-bank employees investigating domestic Indian Visa debit card purchases at points of sale and online.
 
-**Status — pre-M0.** The repository layout has been verified in WSL. These documents describe the planned system. There is no runnable application, deployment or measured performance yet.
+**M0 complete — development foundation.** The frontend and backend run independently. The investigation dashboard and case workflows are planned.
 
-## Why investigate a complaint?
+## What works today
+
+| Component | Implemented and verified |
+| --- | --- |
+| Frontend | A responsive React and TypeScript shell built with Vite, Tailwind CSS and shadcn/ui. It makes no backend requests. |
+| Backend | FastAPI serves `GET /health` independently of database configuration and availability. |
+| Database | SQLAlchemy and Psycopg 3 provide pooled PostgreSQL connections. Opt-in tests verify the development database, application role, pgvector and connection release. |
+
+## Run locally
+
+Use Linux tools in WSL2 Ubuntu. The verified environment uses Python 3.12.3 with `venv` support, Node.js 24.21.0 and npm 11.19.0. Both services and the unit tests run without PostgreSQL, an `.env` file or provider credentials.
+
+### Backend
+
+From the repository root, create a virtual environment and start Uvicorn.
+
+```bash
+cd backend
+python3.12 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+python -m pip check
+python -W error -m pytest -q
+python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+```
+
+In another WSL terminal, run `curl -i http://127.0.0.1:8000/health`. Expect HTTP 200 and `{"status":"ok"}`. Leave Uvicorn running to check both services together. Press Ctrl+C in the server terminal when finished.
+
+### Frontend
+
+In a second terminal at the repository root, install the locked dependencies and start Vite.
+
+```bash
+cd frontend
+npm ci
+npm run dev -- --host 127.0.0.1 --port 5173 --strictPort
+```
+
+Open [http://127.0.0.1:5173](http://127.0.0.1:5173). Expect **DisputeIQ** and **Banking Dispute Investigation** in a responsive card. The shell runs independently of the backend and requires no credentials. Press Ctrl+C to stop Vite.
+
+From `frontend/`, run `npm run typecheck`, `npm run lint` and `npm run build` to check TypeScript, lint the source and generate a production build in `dist/`.
+
+## Database setup for integration tests
+
+Use a local PostgreSQL server with pgvector installed. The verified setup runs PostgreSQL 16.16 on `127.0.0.1:5432` with pgvector 0.6.0.
+
+1. Have a database administrator provision the `disputeiq` database and a restricted login role named `disputeiq_app`. The role must be able to connect without superuser privileges.
+2. Enable the `vector` extension in that database and allow the application role to use it. The tests perform only reads and do not provision database objects.
+3. Set `DATABASE_URL` in the ignored repository-root `.env` using SQLAlchemy's `postgresql+psycopg` driver. Use `.env.example` for the variable names. Keep the file owner-only (`chmod 600 .env` from the repository root) and leave provider keys blank.
+
+An exported environment variable takes precedence over the file. The backend reads settings on the first call to `get_engine()` and reuses the engine within the process. Restart the process after changing connection settings.
+
+### Check connectivity
+
+From `backend/` with the virtual environment active, run this read-only check. Expect `1`, the installed vector extension version and a distance of `5.0`. The context manager returns the connection to the pool.
+
+```bash
+python - <<'PY'
+from sqlalchemy import text
+
+from app.db.session import get_engine
+
+check = text("""
+    SELECT 1, extversion, '[1,2,3]'::vector <-> '[4,6,3]'::vector
+    FROM pg_extension WHERE extname = 'vector'
+""")
+try:
+    with get_engine().connect() as connection:
+        print(connection.execute(check).one())
+except Exception:
+    raise SystemExit("Check the database settings, server and vector extension.") from None
+PY
+```
+
+## Backend tests
+
+Activate the virtual environment with `source backend/.venv/bin/activate` from the repository root or `source .venv/bin/activate` from `backend/`. Both directories use the same `pytest.ini`.
+
+| Selection | Command with warnings treated as errors |
+| --- | --- |
+| Unit tests (default) | `python -W error -m pytest -q` |
+| Database integration tests | `python -W error -m pytest -q -m integration` |
+| Both suites | `python -W error -m pytest -q -m ""` |
+
+The default selection excludes the `integration` marker. An explicit `-m` overrides that selection. The empty expression selects all tests. Runs that include integration tests fail if the database configuration is missing or PostgreSQL is unavailable.
+
+### Maintaining backend dependencies
+
+Declare runtime and development dependencies in `backend/pyproject.toml`. After editing them, regenerate the combined lockfile from `backend/` with the virtual environment active.
+
+```bash
+python -m piptools compile --extra dev --allow-unsafe --strip-extras --no-emit-index-url --no-emit-trusted-host --output-file requirements.txt pyproject.toml
+```
+
+To update an existing `backend/.venv`, activate it and run `python -m piptools sync requirements.txt` from `backend/`. This also removes packages that are no longer in the lockfile.
+
+## Planned investigation workflows
 
 A customer sees two deductions for one purchase. An employee needs to check whether both amounts posted, whether a hold was released and whether someone already opened a dispute. A matching amount and merchant alone cannot answer those questions. DisputeIQ will assemble the relevant records, cite policy and explain the next permitted step.
 
-## Planned capabilities
+### Complaint types
 
 | Complaint | What the employee will see |
 | --- | --- |
@@ -18,7 +114,7 @@ A customer sees two deductions for one purchase. An employee needs to check whet
 
 Unauthorized activity will trigger urgent escalation. Existing cases will support status checks, overdue detection and duplicate prevention. Sensitive actions such as registering a dispute will require employee approval and server-side validation. The simulator cannot move money.
 
-## How it will work
+### Planned architecture
 
 ```mermaid
 flowchart TD
@@ -36,28 +132,16 @@ flowchart TD
   A --> DB
 ```
 
-The modular monolith keeps the workflow and transaction boundaries in one backend. The agent chooses which evidence to request. Python rules check eligibility and the action service controls writes.
+The investigation service will coordinate evidence gathering and persistence. A bounded LangGraph agent will select evidence requests. Python rules will determine eligibility, and authorized handlers will recheck approvals before executing simulated actions.
 
-| Layer | Planned technology |
-| --- | --- |
-| Dashboard | React, TypeScript, Vite, Tailwind CSS, shadcn/ui |
-| API and persistence | Python, FastAPI, Pydantic, SQLAlchemy, Alembic, PostgreSQL |
-| Investigation | LangGraph, LangChain, Gemini with Groq fallback |
-| Retrieval | pypdf, local BGE embeddings, pgvector, BM25, reciprocal rank fusion |
-| Verification | pytest and scenario-based evaluation |
+The planned stack includes Alembic for migrations, LangChain integrations for Gemini and Groq, and hybrid retrieval using pypdf, local BGE embeddings, pgvector, BM25 and reciprocal rank fusion.
 
-## Development setup
+### Roadmap and evaluation
 
-Use VS Code connected to WSL2 Ubuntu. From the repository root, inspect the documentation with `ls -la`. The initial archive contains only documentation and configuration templates. Git omits empty directories.
+M1 will introduce linked synthetic banking records. M2 will connect the dashboard and backend for one end-to-end investigation. M3–M6 will extend scenario coverage, policy retrieval and approval handling. M7 and M8 will focus on reliability, evaluation and a reproducible demo.
 
-M0 will establish the Python and frontend manifests, database setup and verified startup instructions. No install or launch commands have been validated yet. Keep credentials in ignored local configuration. Use synthetic data only.
-
-## Roadmap and evaluation
-
-M0–M2 establish the environment, linked banking records and one end-to-end investigation. M3–M6 add the scenario workflows, policy retrieval and approval handling. M7 measures reliability. M8 documents the demo and limitations.
-
-The evaluation plan covers 25 scenarios plus safety and fallback cases. Measure task success against expected database outcomes, retrieval Recall@5 and MRR, and count unsafe or duplicate writes separately.
+The evaluation plan covers 25 scenarios plus safety and fallback cases. Planned measures include task success, retrieval Recall@5 and MRR, and counts of unsafe or duplicate writes.
 
 ## Limits
 
-This is a simulated employee workflow. It provides no live banking integration, settlement or compliance guarantee. Evidence support is limited to text and digital PDFs. Hosted model availability and the coverage of versioned policy sources can affect outcomes.
+Use synthetic data only. DisputeIQ has no live banking integration and cannot move money. Document processing and hosted model calls are future work. The simulator provides no compliance guarantee.
