@@ -4,6 +4,8 @@
 #
 #    pip-compile --allow-unsafe --extra=dev --no-emit-index-url --no-emit-trusted-host --output-file=requirements.txt --strip-extras pyproject.toml
 #
+alembic==1.20.1
+    # via disputeiq (pyproject.toml)
 annotated-doc==0.0.7
     # via fastapi
 annotated-types==0.8.0
@@ -35,6 +37,10 @@ idna==3.22
     #   httpx2
 iniconfig==2.3.1
     # via pytest
+mako==1.4.3
+    # via alembic
+markupsafe==3.0.4
+    # via mako
 opentelemetry-api==1.46.2
     # via fastapi
 packaging==26.4
@@ -70,7 +76,9 @@ pytest==9.2.0
 python-dotenv==1.2.4
     # via pydantic-settings
 sqlalchemy==2.1.10
-    # via disputeiq (pyproject.toml)
+    # via
+    #   alembic
+    #   disputeiq (pyproject.toml)
 starlette==1.11.2
     # via fastapi
 truststore==0.10.5
@@ -79,6 +87,7 @@ truststore==0.10.5
     #   httpx2
 typing-extensions==4.16.0
     # via
+    #   alembic
     #   anyio
     #   fastapi
     #   httpx2

@@ -2,7 +2,7 @@
 
 DisputeIQ is a simulated tool for issuing-bank employees investigating domestic Indian Visa debit card purchases at points of sale and online.
 
-**M0 complete — development foundation.** The frontend and backend run independently. The investigation dashboard and case workflows are planned.
+**M0 and M1 complete.** The frontend and backend run independently. The investigation dashboard and case workflows are planned.
 
 ## What works today
 
@@ -11,6 +11,8 @@ DisputeIQ is a simulated tool for issuing-bank employees investigating domestic 
 | Frontend | A responsive React and TypeScript shell built with Vite, Tailwind CSS and shadcn/ui. It makes no backend requests. |
 | Backend | FastAPI serves `GET /health` independently of database configuration and availability. |
 | Database | SQLAlchemy and Psycopg 3 provide pooled PostgreSQL connections. Opt-in tests verify the development database, application role, pgvector and connection release. |
+| Banking models | Ten SQLAlchemy mappings and an initial Alembic migration. PostgreSQL constraints, runtime permissions and a migration round-trip were verified on `disputeiq_test`. Both local databases were verified at revision `716314628ebb`. |
+| Synthetic data | Deterministic generation, validation and transactional development loading. Read-only verification matched 13,414 rows and all 400 development cases reconciled across 25 scenarios. |
 
 ## Run locally
 
@@ -51,7 +53,7 @@ From `frontend/`, run `npm run typecheck`, `npm run lint` and `npm run build` to
 Use a local PostgreSQL server with pgvector installed. The verified setup runs PostgreSQL 16.16 on `127.0.0.1:5432` with pgvector 0.6.0.
 
 1. Have a database administrator provision the `disputeiq` database and a restricted login role named `disputeiq_app`. The role must be able to connect without superuser privileges.
-2. Enable the `vector` extension in that database and allow the application role to use it. The tests perform only reads and do not provision database objects.
+2. Enable the `vector` extension in that database and allow the application role to use it. The development connectivity tests perform only reads.
 3. Set `DATABASE_URL` in the ignored repository-root `.env` using SQLAlchemy's `postgresql+psycopg` driver. Use `.env.example` for the variable names. Keep the file owner-only (`chmod 600 .env` from the repository root) and leave provider keys blank.
 
 An exported environment variable takes precedence over the file. The backend reads settings on the first call to `get_engine()` and reuses the engine within the process. Restart the process after changing connection settings.
@@ -78,6 +80,128 @@ except Exception:
 PY
 ```
 
+## Banking migrations
+
+The backend lockfile includes Alembic. Revision `716314628ebb` defines ten banking tables. It grants `disputeiq_app` only `SELECT` on those tables. Its downgrade revokes that grant before dropping the tables. PostgreSQL extension management stays with the administrator.
+
+From the repository root, inspect the revision and render both directions without a database or credentials. Keep `--sql` on both commands to prevent execution.
+
+```bash
+cd backend
+source .venv/bin/activate
+python -m alembic history
+python -m alembic heads
+python -m alembic upgrade head --sql
+python -m alembic downgrade 716314628ebb:base --sql
+```
+
+For online schema comparison, have an administrator provision a separate `disputeiq_migrator` login with `CONNECT` on `disputeiq` and `USAGE` and `CREATE` on the `public` schema. Use `public` as its current schema. This role will own migration-managed objects. Keep the runtime role separate and restricted.
+
+Set `MIGRATION_DATABASE_URL=` in the ignored repository-root `.env.migrations` file (mode `600`). Supply the migrator's SQLAlchemy URL using the `postgresql+psycopg` driver and percent-encode special characters in credentials. An exported `MIGRATION_DATABASE_URL` takes precedence. Alembic never falls back to the application's `DATABASE_URL`.
+
+The initial revision already exists. For a **future model change**, use an isolated development database at the existing migration head. From `backend/` with the virtual environment active, generate a candidate revision with a descriptive message.
+
+```bash
+PGOPTIONS='-c default_transaction_read_only=on' python -m alembic revision --autogenerate -m "describe the schema change"
+```
+
+Review both directions and the offline SQL before applying any revision. Autogeneration filters out tables absent from the model metadata. Review renames and removals manually, and add explicit table grants and matching revocations where required.
+
+### Isolated banking tests
+
+Have the administrator provision an empty `disputeiq_test` database on the same local PostgreSQL 16 server with pgvector enabled (verified with 0.6.0). Both logins need `CONNECT` on the test database and `USAGE` on its `public` schema. Give `CREATE` on that schema only to the migrator among these two roles. Keep the application role separate from the migrator, with no database or schema creation privileges, ownership or inherited write access.
+
+Use the two existing settings above with database name `disputeiq`, explicit host `127.0.0.1`, port `5432` and no URL query parameters. Test mode changes only the parsed database name to `disputeiq_test`. It checks the connected database, login, effective role, schema and server address before use. No separate test passwords are needed.
+
+First confirm the test database has no unrelated tables or data. From `backend/` with the virtual environment active, run the following commands. **Keep `-x target=test` on every test migration command.** Omitting it selects development for upgrades.
+
+```bash
+python -m alembic -x target=test upgrade head
+python -m alembic -x target=test current
+python -W error -m pytest -q -m banking
+```
+
+Expect `716314628ebb (head)`. The banking tests require empty tables. They use the migrator for transactional fixtures and the application role for permission checks. Savepoints isolate cases and closing the outer connection rolls back the fixtures. Pytest never runs migrations.
+
+For a separate **destructive round-trip** on the empty, dedicated test database only, stop other test runs and verify the schema and data first. The online CLI downgrade locks and checks the banking tables for rows before dropping them. At base, check that only the empty Alembic tracking table remains and pgvector is still installed before reapplying.
+
+```bash
+python -m alembic -x target=test downgrade base
+python -m alembic -x target=test current
+# Inspect the test database at base before continuing.
+python -m alembic -x target=test upgrade head
+python -W error -m pytest -q -m banking
+```
+
+## Synthetic banking data
+
+The ten tables model domestic INR purchases on synthetic Visa debit cards. Each transaction represents one payment attempt. The schema preserves repeated processing and separate corrective postings.
+
+| Tables | What they record |
+| --- | --- |
+| `customers`, `cards`, `merchants` | Synthetic identities, masked card suffixes and a shared merchant catalog |
+| `transactions`, `authorizations`, `clearing_records` | Attempts, authorization holds and capture evidence |
+| `ledger_entries`, `reversals`, `refunds` | Actual postings, hold releases, debit corrections and merchant refunds |
+| `disputes` | Existing formal disputes linked to payment attempts |
+
+Count each posting once by entry ID. Holds stay separate from debits. Follow refund credits through the refund record. An unmatched card credit leaves purchase attribution unknown. Partial refund calculations use the verified entitlement. The 24-hour recovery and 12-hour refund processing windows are synthetic test inputs only.
+
+### Generate and validate 500 primary cases
+
+From the repository root, run the offline validator using the backend environment. It builds the dataset in memory, checks each case, prints aggregate counts and resource measurements, and exits without writing files or opening a database connection.
+
+```bash
+PYTHONPATH=backend backend/.venv/bin/python -W error -m scripts.generation.validate \
+    --seed 42 --reference-time 2026-01-10T12:30:00+00:00 \
+    --cases-per-scenario 20 --history-min 3 --history-max 10
+```
+
+| Complaint family | Scenarios | Development | Held out | Total |
+| --- | ---: | ---: | ---: | ---: |
+| Duplicate deductions | 8 | 128 | 32 | 160 |
+| Failed payments | 8 | 128 | 32 | 160 |
+| Missing or partial refunds | 9 | 144 | 36 | 180 |
+| **Total** | **25** | **400** | **100** | **500** |
+
+Each scenario contributes 16 development and four held-out cases. The full dataset contains 16,860 banking records. Development includes 488 primary payment attempts and 2,563 background purchases. Only merchants are shared across partitions. Keep related variations in the same partition and reserve held-out answers for evaluation. A further 100 supporting and safety cases are planned.
+
+The validator checks financial totals, timestamps, references and case isolation. Limited names, merchants, wording, evidence formats, timing and five-paise refund purchase increments can provide shortcuts. Both partitions come from the same simulator. They cannot establish real-world performance.
+
+After completing the isolated database setup above, use this separate optional command to verify all 500 cases in one rollback-only savepoint. The regular integration test uses two cases per scenario. Both require empty test tables and verify that they are empty again after rollback.
+
+```bash
+DISPUTEIQ_TEST_CASES_PER_SCENARIO=20 backend/.venv/bin/python -W error -m pytest \
+    -q -m banking backend/tests/integration/test_scaled_dataset.py
+```
+
+### Populate and verify local development banking data
+
+Use the locked Python 3.12 environment and the local database settings above. Both URLs must specify `127.0.0.1:5432`, database `disputeiq` and no query parameters. The loader requires the ten banking tables in `public` at revision `716314628ebb`. On a freshly provisioned empty development database, first run `python -m alembic upgrade head` from `backend/` with its environment active. This applies the schema permanently. Test migrations use the separate test selector described above.
+
+From the repository root, run the read-only checks below. On a populated baseline both should report an exact match. On an empty database the preflight reports ten empty tables and verification fails until provisioned.
+
+```bash
+# Read-only preflight as disputeiq_migrator
+PYTHONPATH=backend backend/.venv/bin/python -W error -m scripts.generation.load
+
+# Separate read-only comparison as disputeiq_app
+PYTHONPATH=backend backend/.venv/bin/python -W error -m scripts.generation.load --verify
+```
+
+**One-time population.** Only after checking the empty development database, run the following command to commit the development partition. Then rerun `--verify`.
+
+```bash
+PYTHONPATH=backend backend/.venv/bin/python -W error -m scripts.generation.load --apply
+```
+
+The migrator uses `MIGRATION_DATABASE_URL` and owns the tables. The verifier uses `DATABASE_URL` and needs only runtime read access. It compares every mapped value and checks ledger and hold totals. Only the migrator checks the Alembic version because the runtime role has no version-table access.
+
+The loader validates the full 500-case baseline from the generation command above and pins its fingerprint. It persists only development banking rows. The loader takes nonblocking table locks before checking for existing rows in apply mode. It inserts into completely empty tables in one transaction. An exact match skips insertion. Partial or conflicting data, a busy writer or baseline drift stops the load. Inspect discrepancies before retrying. There is no reset or overwrite mode.
+
+To reconstruct associations offline, call `generate_dataset(seed=42, **OPTIONS)` with `OPTIONS` from `scripts.generation.load` and the same generator version. Check the fingerprint against `BASELINE`. For each development key in `data.private`, use `data.complaints[key].customer_id` to find the persisted customer. The same key retrieves external evidence on the complaint and optional `data.policies.get(key)`. Keep private answers, partition membership and target IDs outside runtime inputs. Never pass the complete dataset to a model or banking tool. Only mapped banking fields are inserted.
+
+For the isolated loader tests, run `backend/.venv/bin/python -W error -m pytest -q -m banking backend/tests/integration/test_load.py` from the root. They require empty migrated test tables and roll back every fixture.
+
 ## Backend tests
 
 Activate the virtual environment with `source backend/.venv/bin/activate` from the repository root or `source .venv/bin/activate` from `backend/`. Both directories use the same `pytest.ini`.
@@ -85,8 +209,10 @@ Activate the virtual environment with `source backend/.venv/bin/activate` from t
 | Selection | Command with warnings treated as errors |
 | --- | --- |
 | Unit tests (default) | `python -W error -m pytest -q` |
-| Database integration tests | `python -W error -m pytest -q -m integration` |
-| Both suites | `python -W error -m pytest -q -m ""` |
+| Development connectivity only | `python -W error -m pytest -q -m "integration and not banking"` |
+| Isolated banking schema and permissions | `python -W error -m pytest -q -m banking` |
+| All integration tests (both databases) | `python -W error -m pytest -q -m integration` |
+| All unit and integration tests | `python -W error -m pytest -q -m ""` |
 
 The default selection excludes the `integration` marker. An explicit `-m` overrides that selection. The empty expression selects all tests. Runs that include integration tests fail if the database configuration is missing or PostgreSQL is unavailable.
 
@@ -134,11 +260,11 @@ flowchart TD
 
 The investigation service will coordinate evidence gathering and persistence. A bounded LangGraph agent will select evidence requests. Python rules will determine eligibility, and authorized handlers will recheck approvals before executing simulated actions.
 
-The planned stack includes Alembic for migrations, LangChain integrations for Gemini and Groq, and hybrid retrieval using pypdf, local BGE embeddings, pgvector, BM25 and reciprocal rank fusion.
+The planned stack includes LangChain integrations for Gemini and Groq and hybrid retrieval using pypdf, local BGE embeddings, pgvector, BM25 and reciprocal rank fusion.
 
 ### Roadmap and evaluation
 
-M1 will introduce linked synthetic banking records. M2 will connect the dashboard and backend for one end-to-end investigation. M3–M6 will extend scenario coverage, policy retrieval and approval handling. M7 and M8 will focus on reliability, evaluation and a reproducible demo.
+M1 provides linked synthetic banking records. M2 will connect the dashboard and backend for one end-to-end investigation. M3–M6 will extend scenario coverage, policy retrieval and approval handling. M7 and M8 will focus on reliability, evaluation and a reproducible demo.
 
 The evaluation plan covers 25 scenarios plus safety and fallback cases. Planned measures include task success, retrieval Recall@5 and MRR, and counts of unsafe or duplicate writes.
 
