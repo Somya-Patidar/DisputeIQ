@@ -11,7 +11,7 @@ DisputeIQ is a simulated tool for issuing-bank employees investigating domestic 
 | Frontend | A responsive React and TypeScript shell built with Vite, Tailwind CSS and shadcn/ui. It makes no backend requests. |
 | Backend | FastAPI serves `GET /health` independently of database configuration and availability. |
 | Database | SQLAlchemy and Psycopg 3 provide pooled PostgreSQL connections. Opt-in tests verify the development database, application role, pgvector and connection release. |
-| Banking models | Ten SQLAlchemy mappings define the banking schema. Unit tests inspect metadata and compile PostgreSQL DDL offline. The initial Alembic revision was generated and reviewed offline. Applying it, testing live constraints and loading synthetic records remain pending. |
+| Banking models | Ten SQLAlchemy mappings and an initial Alembic migration. PostgreSQL constraints, runtime permissions and a migration round-trip were verified on `disputeiq_test`. The development database remains unmigrated. |
 
 ## Run locally
 
@@ -52,7 +52,7 @@ From `frontend/`, run `npm run typecheck`, `npm run lint` and `npm run build` to
 Use a local PostgreSQL server with pgvector installed. The verified setup runs PostgreSQL 16.16 on `127.0.0.1:5432` with pgvector 0.6.0.
 
 1. Have a database administrator provision the `disputeiq` database and a restricted login role named `disputeiq_app`. The role must be able to connect without superuser privileges.
-2. Enable the `vector` extension in that database and allow the application role to use it. The tests perform only reads and do not provision database objects.
+2. Enable the `vector` extension in that database and allow the application role to use it. The development connectivity tests perform only reads.
 3. Set `DATABASE_URL` in the ignored repository-root `.env` using SQLAlchemy's `postgresql+psycopg` driver. Use `.env.example` for the variable names. Keep the file owner-only (`chmod 600 .env` from the repository root) and leave provider keys blank.
 
 An exported environment variable takes precedence over the file. The backend reads settings on the first call to `get_engine()` and reuses the engine within the process. Restart the process after changing connection settings.
@@ -106,6 +106,32 @@ PGOPTIONS='-c default_transaction_read_only=on' python -m alembic revision --aut
 
 Review both directions and the offline SQL before applying any revision. Autogeneration filters out tables absent from the model metadata. Review renames and removals manually, and add explicit table grants and matching revocations where required.
 
+### Isolated banking tests
+
+Have the administrator provision an empty `disputeiq_test` database on the same local PostgreSQL 16 server with pgvector enabled (verified with 0.6.0). Both logins need `CONNECT` on the test database and `USAGE` on its `public` schema. Give `CREATE` on that schema only to the migrator among these two roles. Keep the application role separate from the migrator, with no database or schema creation privileges, ownership or inherited write access.
+
+Use the two existing settings above with database name `disputeiq`, explicit host `127.0.0.1`, port `5432` and no URL query parameters. Test mode changes only the parsed database name to `disputeiq_test`. It checks the connected database, login, effective role, schema and server address before use. No separate test passwords are needed.
+
+First confirm the test database has no unrelated tables or data. From `backend/` with the virtual environment active, run the following commands. **Keep `-x target=test` on every test migration command.** Omitting it selects development for upgrades.
+
+```bash
+python -m alembic -x target=test upgrade head
+python -m alembic -x target=test current
+python -W error -m pytest -q -m banking
+```
+
+Expect `716314628ebb (head)`. The banking tests require empty tables. They use the migrator for transactional fixtures and the application role for permission checks. Savepoints isolate cases and closing the outer connection rolls back the fixtures. Pytest never runs migrations.
+
+For a separate **destructive round-trip** on the empty, dedicated test database only, stop other test runs and verify the schema and data first. The online CLI downgrade locks and checks the banking tables for rows before dropping them. At base, check that only the empty Alembic tracking table remains and pgvector is still installed before reapplying.
+
+```bash
+python -m alembic -x target=test downgrade base
+python -m alembic -x target=test current
+# Inspect the test database at base before continuing.
+python -m alembic -x target=test upgrade head
+python -W error -m pytest -q -m banking
+```
+
 ## Backend tests
 
 Activate the virtual environment with `source backend/.venv/bin/activate` from the repository root or `source .venv/bin/activate` from `backend/`. Both directories use the same `pytest.ini`.
@@ -113,8 +139,10 @@ Activate the virtual environment with `source backend/.venv/bin/activate` from t
 | Selection | Command with warnings treated as errors |
 | --- | --- |
 | Unit tests (default) | `python -W error -m pytest -q` |
-| Database integration tests | `python -W error -m pytest -q -m integration` |
-| Both suites | `python -W error -m pytest -q -m ""` |
+| Development connectivity only | `python -W error -m pytest -q -m "integration and not banking"` |
+| Isolated banking schema and permissions | `python -W error -m pytest -q -m banking` |
+| All integration tests (both databases) | `python -W error -m pytest -q -m integration` |
+| All unit and integration tests | `python -W error -m pytest -q -m ""` |
 
 The default selection excludes the `integration` marker. An explicit `-m` overrides that selection. The empty expression selects all tests. Runs that include integration tests fail if the database configuration is missing or PostgreSQL is unavailable.
 
