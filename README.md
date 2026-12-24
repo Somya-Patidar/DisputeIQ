@@ -2,7 +2,7 @@
 
 DisputeIQ is a simulated tool for issuing-bank employees investigating domestic Indian Visa debit card purchases at points of sale and online.
 
-**M0 complete — development foundation.** The frontend and backend run independently. The investigation dashboard and case workflows are planned.
+**M0 complete. M1 in progress.** The frontend and backend run independently. The investigation dashboard and case workflows are planned.
 
 ## What works today
 
@@ -11,6 +11,7 @@ DisputeIQ is a simulated tool for issuing-bank employees investigating domestic 
 | Frontend | A responsive React and TypeScript shell built with Vite, Tailwind CSS and shadcn/ui. It makes no backend requests. |
 | Backend | FastAPI serves `GET /health` independently of database configuration and availability. |
 | Database | SQLAlchemy and Psycopg 3 provide pooled PostgreSQL connections. Opt-in tests verify the development database, application role, pgvector and connection release. |
+| Banking models | Ten SQLAlchemy mappings define the banking schema. Unit tests inspect metadata and compile PostgreSQL DDL offline. Migrations, live constraint tests and synthetic records are pending. |
 
 ## Run locally
 
