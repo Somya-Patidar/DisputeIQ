@@ -26,6 +26,7 @@ def _exact_amount(value: object) -> Decimal:
 
 
 Money = Annotated[Decimal, Field(max_digits=14, decimal_places=2), BeforeValidator(_exact_amount)]
+AggregateMoney = Annotated[Decimal, BeforeValidator(_exact_amount)]
 Instant = Annotated[AwareDatetime, AfterValidator(lambda t: t.astimezone(UTC))]
 NonBlank = Annotated[str, Field(min_length=1)]
 
