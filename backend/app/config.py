@@ -6,7 +6,7 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ArgumentError
 
 
-class Settings(BaseSettings):
+class _RootSettings(BaseSettings):
     model_config = SettingsConfigDict(
         env_file=Path(__file__).resolve().parents[2] / ".env",
         env_file_encoding="utf-8",
@@ -14,6 +14,34 @@ class Settings(BaseSettings):
         hide_input_in_errors=True,
     )
 
+
+class LLMSettings(_RootSettings):
+    gemini_api_key: SecretStr | None = Field(default=None, repr=False, exclude=True)
+    groq_api_key: SecretStr | None = Field(default=None, repr=False, exclude=True)
+    gemini_model: str = "gemini-3.5-flash-lite"
+    groq_model: str = "openai/gpt-oss-20b"
+    llm_timeout_seconds: int = Field(default=30, ge=1, le=120)
+    llm_max_retries: int = Field(default=1, ge=0, le=3)
+
+    @field_validator("gemini_api_key", "groq_api_key", mode="before")
+    @classmethod
+    def normalize_credential(cls, value: object) -> object:
+        if isinstance(value, SecretStr):
+            value = value.get_secret_value()
+        if value is None or isinstance(value, str):
+            return SecretStr(value) if value and value.strip() else None
+        # Retain a type error without exposing the input in structured errors.
+        return {"error": "Expected a string"}
+
+    @field_validator("gemini_model", "groq_model")
+    @classmethod
+    def validate_model_name(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Model name cannot be blank")
+        return value.strip()
+
+
+class Settings(_RootSettings):
     database_url: SecretStr = Field(repr=False, exclude=True)
 
     @model_validator(mode="before")

@@ -260,7 +260,7 @@ flowchart TD
 
 The investigation service will coordinate evidence gathering and persistence. A bounded LangGraph agent will select evidence requests. Python rules will determine eligibility, and authorized handlers will recheck approvals before executing simulated actions.
 
-The planned stack includes LangChain integrations for Gemini and Groq and hybrid retrieval using pypdf, local BGE embeddings, pgvector, BM25 and reciprocal rank fusion.
+LangGraph will use the Gemini and Groq SDKs directly. Provider settings are optional and listed in `.env.example`. Hybrid retrieval is planned using pypdf, local BGE embeddings, pgvector, BM25 and reciprocal rank fusion.
 
 ### Roadmap and evaluation
 
