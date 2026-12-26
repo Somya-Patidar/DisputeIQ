@@ -29,7 +29,7 @@ class LLMSettings(_RootSettings):
         if isinstance(value, SecretStr):
             value = value.get_secret_value()
         if value is None or isinstance(value, str):
-            return SecretStr(value) if value and value.strip() else None
+            return SecretStr(value.strip()) if value and value.strip() else None
         # Retain a type error without exposing the input in structured errors.
         return {"error": "Expected a string"}
 

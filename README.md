@@ -216,6 +216,16 @@ Activate the virtual environment with `source backend/.venv/bin/activate` from t
 
 The default selection excludes the `integration` marker. An explicit `-m` overrides that selection. The empty expression selects all tests. Runs that include integration tests fail if the database configuration is missing or PostgreSQL is unavailable.
 
+### Optional live Gemini check
+
+The offline tests use mocked Gemini responses. For a separate live check, configure `GEMINI_API_KEY` in the environment or ignored root `.env` and use the default `gemini-3.5-flash-lite` model. From the repository root run
+
+```bash
+PYTHONPATH=backend backend/.venv/bin/python -m scripts.gemini_smoke --live
+```
+
+This consumes provider quota. It sends up to three single-attempt requests with synthetic data, reports sanitized tool selections and structured extraction, and prints elapsed time and available token counts. It supplies a fictional search result only for a matching search. It never executes banking tools or connects to PostgreSQL.
+
 ### Maintaining backend dependencies
 
 Declare runtime and development dependencies in `backend/pyproject.toml`. After editing them, regenerate the combined lockfile from `backend/` with the virtual environment active.
@@ -260,7 +270,7 @@ flowchart TD
 
 The investigation service will coordinate evidence gathering and persistence. A bounded LangGraph agent will select evidence requests. Python rules will determine eligibility, and authorized handlers will recheck approvals before executing simulated actions.
 
-LangGraph will use the Gemini and Groq SDKs directly. Provider settings are optional and listed in `.env.example`. Hybrid retrieval is planned using pypdf, local BGE embeddings, pgvector, BM25 and reciprocal rank fusion.
+M2 uses the Gemini SDK directly. Groq integration and a shared provider interface are deferred until M7, subject to reliability and quota needs. Hybrid retrieval is planned using pypdf, local BGE embeddings, pgvector, BM25 and reciprocal rank fusion.
 
 ### Roadmap and evaluation
 
@@ -270,4 +280,4 @@ The evaluation plan covers 25 scenarios plus safety and fallback cases. Planned 
 
 ## Limits
 
-Use synthetic data only. DisputeIQ has no live banking integration and cannot move money. Document processing and hosted model calls are future work. The simulator provides no compliance guarantee.
+Use synthetic data only. DisputeIQ has no live banking integration and cannot move money. Document processing and model-driven investigations are future work. The simulator provides no compliance guarantee.

@@ -35,7 +35,7 @@ def test_environment_overrides_file_and_ignores_database(
         "GEMINI_MODEL=file-model\nLLM_TIMEOUT_SECONDS=60\n",
         encoding="utf-8",
     )
-    monkeypatch.setenv("GEMINI_API_KEY", "env_dummy")
+    monkeypatch.setenv("GEMINI_API_KEY", "  env_dummy  ")
     monkeypatch.setenv("GROQ_API_KEY", "  ")
     monkeypatch.setenv("GEMINI_MODEL", " env-model ")
     settings = LLMSettings(_env_file=env_file)
