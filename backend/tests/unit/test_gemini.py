@@ -278,3 +278,92 @@ def test_graph_redirect_blocked(settings: LLMSettings, transport: Mock) -> None:
         budget.request()
         gemini.send("hello")
     assert budget.api_attempts == transport.call_count == 1
+
+
+def test_investigation_smoke_opt_in(transport: Mock, monkeypatch: pytest.MonkeyPatch) -> None:
+    from scripts import investigation_smoke
+
+    for args in ([], ["--li"]):
+        monkeypatch.setattr("sys.argv", ["investigation_smoke", *args])
+        with pytest.raises(SystemExit) as exc:
+            investigation_smoke.main()
+        assert exc.value.code == 2
+    transport.assert_not_called()
+    genai.Client.assert_not_called()
+
+
+def test_investigation_smoke_ceiling(settings: LLMSettings, transport: Mock) -> None:
+    from app.agent import budget
+    from app.llm import gemini
+    from scripts.investigation_smoke import _limits
+
+    tracker = InvestigationBudget()
+    transport.side_effect = [
+        httpx2.Response(200, json=call("search_transactions", amount="12.00")),
+        httpx2.Response(503, json={"error": {"code": 503}}),
+    ]
+    with _limits(), Gemini(settings, tools=smoke.TOOLS, budget=tracker) as client:
+        tracker.request()
+        client.send("test")
+        with pytest.raises(BudgetExhausted):
+            tracker.request()
+        tracker.request(final=True)
+        with pytest.raises(GeminiError, match="temporary"):
+            client.structured("test", smoke.Details)
+        with pytest.raises(BudgetExhausted):
+            client.structured("over limit", smoke.Details)
+        assert transport.call_count == tracker.api_attempts == tracker.logical_calls == 2
+        gemini.sleep.assert_not_called()
+    assert (budget.MAX_REQUESTS, budget.MAX_ATTEMPTS, gemini.MAX_RETRIES) == (4, 5, 1)
+
+
+@pytest.mark.parametrize("mode", ["timeout", "quota", "unavailable", "invalid", "no_match"])
+def test_investigation_smoke_stop(mode: str, settings: LLMSettings, transport: Mock,
+                                  capsys: pytest.CaptureFixture[str]) -> None:
+    from unittest.mock import MagicMock
+
+    from scripts import investigation_smoke
+
+    from uuid import UUID
+    from app.investigations.contracts import Complaint, InvestigationContext, InvestigationInput, Receipt
+
+    cutoff = investigation_smoke.M2_SNAPSHOT
+    receipt = Receipt(merchant_name="Test Shop", order_reference="private-order",
+                      amount="12.00", issued_at=cutoff, currency="INR")
+    case = InvestigationInput(
+        context=InvestigationContext(customer_id=UUID(int=1), employee_id=UUID(int=2),
+                                     effective_at=cutoff),
+        complaint=Complaint(text="test", receipts=(receipt,)),
+    )
+    engine = MagicMock()
+    db = engine.connect.return_value.__enter__.return_value
+    db.execute.return_value.mappings.return_value.all.return_value = []
+    if mode == "timeout":
+        transport.side_effect = httpx2.ReadTimeout("private")
+    elif mode in ("quota", "unavailable"):
+        transport.return_value = httpx2.Response(429 if mode == "quota" else 503, json={})
+    else:
+        amount = "invalid" if mode == "invalid" else str(receipt.amount)
+        transport.return_value = httpx2.Response(200, json=call("search_transactions", amount=amount))
+    with patch("app.llm.gemini.LLMSettings", return_value=settings):
+        assert investigation_smoke._run(case, engine) == 1
+    transport.assert_called_once()
+    report = capsys.readouterr().out
+    assert '"api_attempts": 1' in report and "dummy_marker" not in report
+    assert str(case.context.customer_id) not in report and receipt.order_reference not in report
+    assert "private" not in report and "YWJj" not in report
+    if mode == "no_match":
+        assert "canonical True candidates 0" in report and "no_match" in report
+    else:
+        engine.connect.assert_not_called()
+
+
+def test_development_only_smoke_input(monkeypatch: pytest.MonkeyPatch) -> None:
+    from scripts.generation import dataset, development_input
+
+    plan = dataset._plan(42, 20, development_only=True)
+    assert len(plan) == 400 and all(row[2] == "development" for row in plan)
+    monkeypatch.setattr(development_input, "approved_dataset", Mock(side_effect=AssertionError))
+    case = development_input.development_input(development_only=True)
+    assert len(case.complaint.receipts) == 1
+    assert case.complaint.receipts[0].merchant_name == "Copper Kite Cafe"

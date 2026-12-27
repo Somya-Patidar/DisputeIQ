@@ -66,13 +66,15 @@ class Dataset:
     private: dict[UUID, Evaluation] = field(default_factory=dict, repr=False)
 
 
-def _plan(seed: int, count: int) -> list[tuple[str, UUID, Partition, int]]:
+def _plan(seed: int, count: int, *, development_only: bool = False) -> list[tuple[str, UUID, Partition, int]]:
     """Assign whole groups before any wording or financial variation."""
     plan = []
     held = round(count / 5)
     for scenario in SCENARIOS:
         # Independent streams keep existing groups in the same split on resize.
         for partition, size in (("development", count - held), ("held_out", held)):
+            if development_only and partition != "development":
+                continue
             stream = Random(f"{seed}:{scenario}:{partition}")
             for i in range(size):
                 plan.append((scenario, _id(stream), partition, i))
@@ -231,14 +233,15 @@ def _history(bank: BankingRecords, catalog: list[Merchant], rng: Random,
 
 
 def generate_dataset(*, seed: int, reference_time: datetime, cases_per_scenario: int = 20,
-                     history_min: int = 3, history_max: int = 10) -> Dataset:
+                     history_min: int = 3, history_max: int = 10,
+                     development_only: bool = False) -> Dataset:
     """Build an in-memory, partitioned evaluation set without opening a database."""
     if reference_time.utcoffset() is None:
         raise ValueError("reference_time must be timezone-aware")
     if cases_per_scenario < 1 or not 0 <= history_min <= history_max:
         raise ValueError("Expected positive case count and ordered, nonnegative history bounds")
     cutoff = reference_time.astimezone(UTC)
-    plan = _plan(seed, cases_per_scenario)
+    plan = _plan(seed, cases_per_scenario, development_only=development_only)
     result = Dataset()
     rng = Random(f"catalog:{seed}")
     catalog = [Merchant(merchant_id=_id(rng), merchant_name=name, merchant_category_code=code,

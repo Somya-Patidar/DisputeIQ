@@ -14,6 +14,7 @@ from sqlalchemy import Engine
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.agent import budget, graph
+from app.agent.finalization import _prompt
 from app.agent.graph import run_investigation
 from app.agent.tools import BankingTools
 from app.banking.disputes import DisputeEvidence
@@ -136,6 +137,12 @@ def test_normal(script: Script, narrow: bool) -> None:
     assert out.result.outstanding_excess == Decimal("19.55")
     assert out.reconciliation.reasons == ("duplicate_debit",)
     assert out.reconciliation.entry_ids == (UUID(int=6), UUID(int=7))
+    facts = prompt_facts(script)
+    assert facts["debits"]["distinct_debit_count"] == 2
+    assert facts["balance"]["excess_positive"] is True
+    assert facts["balance"]["outstanding_excess"] == "19.55"
+    assert facts["reversal"]["posted_reversal_credits"] == "0.00"
+    assert facts["reversal"]["basis"] == "not_verified"
     m = out.metrics
     assert (m.logical_calls, m.api_attempts, m.refinements) == (2, 2, 0)
     assert out.explanation.source == "assessment" and out.explanation.failure is None
@@ -264,6 +271,13 @@ def test_indeterminate(script: Script) -> None:
     assert out.metrics.logical_calls == 1 and out.explanation.source == "deterministic"
     assert "indeterminate" in out.explanation.text and "unknown" in out.explanation.text
     assert out.result.net_deduction is out.result.outstanding_excess is None
+    # Inspect serialization offline. No assessment request is sent for uncertain evidence.
+    prompt = _prompt(CASE.complaint, out.explanation.facts, out.reconciliation)
+    data = json.loads(prompt.split("\n", 1)[1])
+    assert data["determination"] == "indeterminate" and "ambiguous_posting" in data["reasons"]
+    balance = next(f for f in data["facts"] if f["kind"] == "balance")
+    assert balance["basis"] == "uncertain"
+    assert balance["net_deduction"] is balance["outstanding_excess"] is balance["excess_positive"] is None
 
 
 def test_contradiction(script: Script) -> None:
@@ -309,14 +323,21 @@ def test_replayed_single_debit_cannot_support_charged_twice(script: Script) -> N
     assert out.reconciliation.entry_ids == (UUID(int=6),)
     assert out.explanation.failure == "ungrounded" and out.explanation.assessment is None
     assert "1 posted debit totaling INR 19.55" in out.explanation.text
+    facts = prompt_facts(script)
+    assert facts["debits"]["distinct_debit_count"] == 1
+    assert facts["balance"]["net_deduction"] == "19.55"
+    assert facts["balance"]["outstanding_excess"] == "0.00"
+    assert facts["balance"]["excess_positive"] is False
 
 
-@pytest.mark.parametrize("amount,reason,excess", [
-    ("4.55", "partial_reversal", "15.00"), ("19.55", "duplicate_reversed", "0.00"),
-])
-def test_reversal_preserves_two_debits_without_refund(
-    script: Script, amount: str, reason: str, excess: str,
-) -> None:
+def prompt_facts(script: Script) -> dict[str, dict]:
+    prompt = script.client.interactions.create.call_args.kwargs["input"]
+    data = json.loads(prompt.split("\n", 1)[1])
+    assert data["determination"] == "determined"
+    return {f["kind"]: f for f in data["facts"]}
+
+
+def reversed_payment(amount: str) -> PaymentEvidence:
     sample = payment(TX)
     reversal = ReversalEvidence(
         transaction_id=TX.transaction_id, reversal_id=UUID(int=20), authorization_id=None,
@@ -328,10 +349,31 @@ def test_reversal_preserves_two_debits_without_refund(
         reversal_id=reversal.reversal_id, refund_id=None, direction="CREDIT",
         amount=Decimal(amount), posted_at=NOW,
     )
-    script.payment.return_value = sample.model_copy(update={
+    return sample.model_copy(update={
         "reversals": (reversal,), "ledger_entries": (*sample.ledger_entries, credit),
     })
+
+
+@pytest.mark.parametrize("amount,reason,excess", [
+    ("4.55", "partial_reversal", "15.00"), ("19.55", "duplicate_reversed", "0.00"),
+])
+def test_reversal_preserves_two_debits_without_refund(
+    script: Script, amount: str, reason: str, excess: str,
+) -> None:
+    script.payment.return_value = reversed_payment(amount)
     out = run_investigation(CASE, script.engine)
+    facts = prompt_facts(script)
+    assert facts["debits"]["distinct_debit_count"] == 2
+    assert facts["debits"]["gross_posted_debits"] == "39.10"
+    assert facts["reversal"]["posted_reversal_credits"] == amount
+    assert facts["reversal"]["basis"] == "observed"
+    assert facts["refund"]["posted_refund_credits"] == "0.00"
+    assert facts["refund"]["basis"] == "not_verified"
+    assert facts["balance"]["purchase_obligation"] == "19.55"
+    assert facts["balance"]["net_deduction"] == ("34.55" if amount == "4.55" else "19.55")
+    assert facts["balance"]["outstanding_excess"] == excess
+    assert facts["balance"]["excess_positive"] is (excess == "15.00")
+    assert facts["dispute"]["visible_dispute_count"] == 0
     assert out.reconciliation.reasons == (reason,)
     assert out.reconciliation.posted_reversal_credits == Decimal(amount)
     assert out.reconciliation.posted_refund_credits == Decimal("0.00")
@@ -341,6 +383,67 @@ def test_reversal_preserves_two_debits_without_refund(
     assert "Two posted debits — supported." in out.explanation.text
     assert "2 posted debits totaling INR 39.10" in out.explanation.text
     assert "No refund credit was verified" in out.explanation.text
+
+
+@pytest.mark.parametrize("replay_failure", [False, True])
+def test_correction_context_and_failed_assessment(script: Script, replay_failure: bool) -> None:
+    case = CASE.model_copy(update={"complaint": Complaint(text="I was debited twice.",
+                                                         receipts=(RECEIPT,))})
+    script.payment.return_value = reversed_payment("19.55")
+
+    def provider(**options):
+        if "tools" in options:
+            return script.create(**options)
+        instructions, payload = options["input"].split("\n", 1)
+        for rule in (
+            "only explicit or reasonably implied complaint issues",
+            "Missing refund or dispute evidence alone raises no complaint",
+            "even for insufficient_evidence", "charged_twice: cite debits",
+            "supported even after correction", "excess_remains: cite balance",
+            "excess_positive true means supported, false means contradicted",
+            "Positive net deduction alone is insufficient",
+            "A reversal is distinct from a merchant refund",
+            "not_verified means insufficient_evidence", "insufficient_evidence and no refs",
+            "highlight them in findings without adding claims",
+        ):
+            assert rule in instructions
+        data = json.loads(payload)
+        assert data["complaint"] == case.complaint.text
+        assert data["reasons"] == ["duplicate_reversed"]
+        refs = {f["kind"]: f["ref"] for f in data["facts"]}
+        findings = [refs[k] for k in ("debits", "reversal", "balance")]
+        claims = [{"topic": "charged_twice", "verdict": "supported", "evidence": findings}]
+        concerns = []
+        if replay_failure:
+            concerns = ["refund_posted", "dispute_recorded"]
+            claims = [
+                {"topic": "charged_twice", "verdict": "supported", "evidence": [refs["debits"]]},
+                {"topic": "reversal_posted", "verdict": "supported", "evidence": [refs["reversal"]]},
+                {"topic": "excess_remains", "verdict": "supported", "evidence": [refs["balance"]]},
+                *({"topic": topic, "verdict": "insufficient_evidence", "evidence": []}
+                  for topic in concerns),
+            ]
+        answer = {"claims": claims, "findings": findings, "concerns": concerns}
+        return response({"type": "model_output", "content": [
+            {"type": "text", "text": json.dumps(answer)},
+        ]}, status="completed")
+
+    script.client.interactions.create.side_effect = provider
+    out = run_investigation(case, script.engine)
+    assert out.metrics.logical_calls == out.metrics.api_attempts == 2
+    assert out.result.net_deduction == Decimal("19.55")
+    assert out.result.outstanding_excess == Decimal("0.00")
+    explanation = out.explanation
+    assert "Posted reversal credits total INR 19.55." in explanation.text
+    assert "The outstanding excess is INR 0.00." in explanation.text
+    assert "Outstanding questions" not in explanation.text
+    if replay_failure:
+        assert explanation.source == "fallback" and explanation.failure == "ungrounded"
+        assert explanation.assessment is None and "Complaint interpretation" not in explanation.text
+    else:
+        assert explanation.source == "assessment"
+        assert [c.topic for c in explanation.assessment.claims] == ["charged_twice"]
+        assert explanation.assessment.findings[1] == prompt_facts(script)["reversal"]["ref"]
 
 
 def test_aggregate(script: Script) -> None:
@@ -353,6 +456,7 @@ def test_aggregate(script: Script) -> None:
     script.search.return_value = page(tx)
     out = run_investigation(case, script.engine)
     assert "INR 1999999999999.98" in out.explanation.text
+    assert prompt_facts(script)["debits"]["gross_posted_debits"] == "1999999999999.98"
     assert out.result.net_deduction == Decimal("1999999999999.98")
     assert out.result.outstanding_excess == Decimal("999999999999.99")
 
@@ -431,6 +535,7 @@ def test_narrow_miss_can_be_verified(script: Script) -> None:
     ("Charged twice", "charged_twice", "debits", "supported"),
     ("Is there still an extra debit?", "excess_remains", "balance", "supported"),
     ("Is a refund posted?", "refund_posted", "refund", "insufficient_evidence"),
+    ("My refund is missing", "refund_posted", "refund", "insufficient_evidence"),
     ("Was it reversed?", "reversal_posted", "reversal", "insufficient_evidence"),
     ("Did I open a dispute?", "dispute_recorded", "dispute", "insufficient_evidence"),
     ("Where is my luggage?", "unclear", None, "insufficient_evidence"),
@@ -504,6 +609,7 @@ def test_dispute_present(script: Script) -> None:
     script.client.interactions.create.side_effect = provider
     out = run_investigation(case, script.engine)
     assert out.explanation.source == "assessment" and "The search found 1 dispute record" in out.explanation.text
+    assert prompt_facts(script)["dispute"]["visible_dispute_count"] == 1
 
 
 @pytest.mark.parametrize("mode", ["malformed", "amount", "invented_ref", "refund", "unavailable"])

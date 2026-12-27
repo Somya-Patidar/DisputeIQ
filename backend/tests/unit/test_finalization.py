@@ -84,6 +84,15 @@ def test_reversal_requires_credit() -> None:
     assert not grounded(answer, FACTS, no_credit)
 
 
+@pytest.mark.parametrize("topic,ref", [("refund_posted", REFUND), ("dispute_recorded", DISPUTE)])
+def test_unverified_event_requires_its_own_reference(topic: str, ref: str) -> None:
+    claim = Claim(topic=topic, verdict="insufficient_evidence", evidence=())
+    answer = Assessment(claims=(claim,), findings=(), concerns=(topic,))
+    assert not grounded(answer, FACTS, RESULT)
+    cited = claim.model_copy(update={"evidence": (ref,)})
+    assert grounded(Assessment(claims=(cited,), findings=(ref,), concerns=(topic,)), FACTS, RESULT)
+
+
 @pytest.mark.parametrize("key,value", [
     ("amount", "9000.00"), ("status", "resolved"), ("policy", "eligible"),
     ("transaction_id", "forged"), ("date", "tomorrow"), ("action", "refund"),

@@ -1,5 +1,6 @@
 """Emit one development input as JSON for a trusted offline consumer."""
 
+import argparse
 from decimal import Decimal
 from uuid import UUID
 
@@ -8,8 +9,12 @@ from app.investigations.contracts import (
 )
 
 from .common import Receipt as GeneratedReceipt
-from .dataset import Dataset
-from .load import CUTOFF, approved_dataset
+from .dataset import Dataset, generate_dataset
+from .load import CUTOFF, OPTIONS, approved_dataset
+from .validate import fingerprint
+
+# Development streams from the approved snapshot, shuffled without evaluation groups.
+DEVELOPMENT_BASELINE = "3c1851fa9024e974500dd6f00aa8c11d212344b9839da8ce8c02bc577ffc00b8"
 
 # Simulated employee for local development only. This is not authentication.
 EMPLOYEE_ID = UUID("436b20fe-9121-4d81-9878-a148655060fc")
@@ -47,8 +52,13 @@ def _project(data: Dataset, key: UUID) -> InvestigationInput:
     )
 
 
-def development_input() -> InvestigationInput:
-    data = approved_dataset()
+def development_input(*, development_only: bool = False) -> InvestigationInput:
+    if development_only:
+        data = generate_dataset(seed=42, development_only=True, **OPTIONS)
+        if fingerprint(data) != DEVELOPMENT_BASELINE:
+            raise ValueError("Development baseline mismatch")
+    else:
+        data = approved_dataset()
     # Locate the reviewed fixture by observable receipt details alone.
     keys = [
         key for key, case in data.private.items()
@@ -63,4 +73,7 @@ def development_input() -> InvestigationInput:
 
 
 if __name__ == "__main__":
-    print(development_input().model_dump_json())
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--development-only", action="store_true")
+    args = parser.parse_args()
+    print(development_input(development_only=args.development_only).model_dump_json())

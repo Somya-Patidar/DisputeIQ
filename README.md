@@ -226,6 +226,16 @@ PYTHONPATH=backend backend/.venv/bin/python -m scripts.gemini_smoke --live
 
 This consumes provider quota. It sends up to three single-attempt requests with synthetic data, reports sanitized tool selections and structured extraction, and prints elapsed time and available token counts. It supplies a fictional search result only for a matching search. It never executes banking tools or connects to PostgreSQL.
 
+### Optional live investigation check
+
+Run only for an authorized live experiment. This command sends synthetic complaint and evidence data to Gemini and consumes quota. It requires the configured default Gemini model and key, the existing populated local development database and restricted application login. Run from the repository root in a separate process.
+
+```bash
+PYTHONPATH=backend backend/.venv/bin/python -m scripts.investigation_smoke --live
+```
+
+The command obtains one trusted input through the offline adapter's `--development-only` mode, which skips evaluation groups before generation. It runs the investigation graph once with read-only banking transactions and at most two provider attempts, one for planning and one for assessment. Retries are disabled. The report omits internal banking identifiers. Exit 1 can include a valid financial result with a fallback explanation. Inspect the report before considering another run.
+
 ### Maintaining backend dependencies
 
 Declare runtime and development dependencies in `backend/pyproject.toml`. After editing them, regenerate the combined lockfile from `backend/` with the virtual environment active.
