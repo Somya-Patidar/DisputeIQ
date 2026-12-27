@@ -1,4 +1,7 @@
+import subprocess
+import sys
 from decimal import Decimal
+from pathlib import Path
 from uuid import UUID
 
 from sqlalchemy import CheckConstraint, DateTime, Numeric, UniqueConstraint
@@ -44,14 +47,22 @@ COLUMNS = {
 }
 
 
-def test_model_registration_and_columns() -> None:
+def test_application_registration() -> None:
     configure_mappers()
-    tables = Base.metadata.tables
-    assert set(tables) == set(COLUMNS)
+    # Complete application schema for revision bad661726a74.
+    assert set(Base.metadata.tables) == set(COLUMNS) | {"investigations"}
     assert {mapper.class_ for mapper in Base.registry.mappers} == {
         getattr(models, name) for name in models.__all__
     }
-    assert len(Base.registry.mappers) == 10
+
+
+def test_model_registration_and_columns() -> None:
+    tables = models.BANKING_TABLES
+    assert set(tables) == set(COLUMNS)
+    assert len(models.BANKING_MODELS) == len(tables) == 10
+    assert sum(len(table.columns) for table in tables.values()) == 80
+    assert {model.__table__ for model in models.BANKING_MODELS} == set(tables.values())
+    assert set(models.BANKING_MODELS) <= {mapper.class_ for mapper in Base.registry.mappers}
     for name, spec in COLUMNS.items():
         table = tables[name]
         fields = spec.split()
@@ -71,9 +82,61 @@ def test_model_registration_and_columns() -> None:
                 assert column.type.python_type is Decimal
 
 
+def test_banking_order() -> None:
+    ordered = models.SORTED_BANKING_TABLES
+    assert [table.name for table in ordered] == [
+        "customers", "merchants", "cards", "transactions", "authorizations",
+        "disputes", "refunds", "clearing_records", "reversals", "ledger_entries",
+    ]
+    for index, table in enumerate(ordered):
+        for fk in table.foreign_key_constraints:
+            assert fk.referred_table in ordered[:index]
+
+
+def test_operational_table_excluded() -> None:
+    # Register before the model package and loader initialize their module constants.
+    # A fresh interpreter keeps the extra table out of other tests and Alembic.
+    root = Path(__file__).resolve().parents[3]
+    code = """
+import sys
+from unittest.mock import Mock
+from sqlalchemy import Column, ForeignKey, Table
+sys.path.insert(0, "backend")
+from app.db.base import Base
+extra = Table("operational_probe", Base.metadata,
+              Column("customer_id", ForeignKey("customers.customer_id"), primary_key=True))
+
+from scripts.generation import load
+from scripts.generation.dataset import generate_dataset
+from scripts.generation.validate import fingerprint, validate
+
+expected = set(sys.argv[1:])
+assert set(Base.metadata.tables) == expected | {"investigations", extra.name}
+data = generate_dataset(seed=42, reference_time=load.CUTOFF, cases_per_scenario=1,
+                        development_only=True)
+assert set(data.banking) == expected
+validate(data, reference_time=load.CUTOFF, cases_per_scenario=1)
+fingerprint(data)
+assert {table.name for table in load.TABLES} == expected
+db = Mock()
+db.scalar.return_value = 0
+assert load.compare(db, {}) is False
+assert {call.args[0].get_final_froms()[0].name for call in db.scalar.call_args_list} == expected
+
+data.banking[extra.name] = []
+for check in (fingerprint, lambda d: validate(d, reference_time=load.CUTOFF, cases_per_scenario=1)):
+    try:
+        check(data)
+    except (ValueError, AssertionError):
+        continue
+    raise AssertionError("Unexpected operational table accepted")
+"""
+    subprocess.run([sys.executable, "-W", "error", "-c", code, *COLUMNS], cwd=root, check=True)
+
+
 def test_foreign_keys_and_scope() -> None:
     links = set()
-    for table in Base.metadata.tables.values():
+    for table in models.BANKING_TABLES.values():
         for fk in table.foreign_key_constraints:
             assert fk.ondelete == "RESTRICT"
             assert fk.match in (None, "SIMPLE")
@@ -104,7 +167,7 @@ def test_foreign_keys_and_scope() -> None:
 
 
 def test_unique_keys_and_indexes() -> None:
-    tables = Base.metadata.tables.values()
+    tables = models.BANKING_TABLES.values()
     assert {
         (table.name, *constraint.columns.keys())
         for table in tables
@@ -149,10 +212,11 @@ def test_postgresql_ddl_compiles_offline() -> None:
 def test_money_and_source_checks() -> None:
     checks = {
         constraint.name: str(constraint.sqltext)
-        for table in Base.metadata.tables.values()
+        for table in models.BANKING_TABLES.values()
         for constraint in table.constraints
         if isinstance(constraint, CheckConstraint)
     }
+    assert len(checks) == 36
     for table in COLUMNS.keys() - {"customers", "merchants", "cards"}:
         field = "disputed_amount" if table == "disputes" else "amount"
         assert checks[f"ck_{table}_{field}"] == f"{field} > 0 AND {field} < 1000000000000"

@@ -9,26 +9,32 @@ from sqlalchemy import Connection, create_engine, func, make_url, select, text
 from sqlalchemy.pool import NullPool
 
 from app.config import Settings
-from app.db.base import Base
+from app.db.models import SORTED_BANKING_TABLES
 from migrations.database import APP, MIGRATOR, DatabaseGuardError, MigrationSettings, verify_identity
+from migrations.schema import BANKING_REVISION, INVESTIGATION_REVISION
 
-from .dataset import generate_dataset
+from .dataset import Dataset, generate_dataset
 from .validate import fingerprint, validate
 
-REVISION = "716314628ebb"
 CUTOFF = datetime(2026, 1, 10, 12, 30, tzinfo=UTC)
 OPTIONS = dict(reference_time=CUTOFF, cases_per_scenario=20, history_min=3, history_max=10)
 # Pin the approved generator output, including partition membership and associations.
 BASELINE = "0118b8be4a08b97f17a064a3bb97b979819a6e4f628aa3c0f21838b4c0ec7898"
-TABLES = Base.metadata.sorted_tables
+TABLES = SORTED_BANKING_TABLES
 Rows = dict[str, list[dict[str, object]]]
 
 
-def development_rows() -> Rows:
+def approved_dataset() -> Dataset:
+    """Offline only. Verify the complete baseline before selecting development data."""
     data = generate_dataset(seed=42, **OPTIONS)
     validate(data, **OPTIONS)
     if fingerprint(data) != BASELINE:
         raise DatabaseGuardError("Generated dataset differs from the reviewed baseline.")
+    return data
+
+
+def development_rows() -> Rows:
+    data = approved_dataset()
     cases = {k: v for k, v in data.private.items() if v.partition == "development"}
     families = Counter(v.answer.scenario[0] for v in cases.values())
     if families != {"S": 128, "F": 128, "R": 144}:
@@ -81,8 +87,12 @@ def _guard(db: Connection, role: str, *, test: bool) -> None:
     if len(required) != 11 or any(owners.get(name) != MIGRATOR for name in required):
         raise DatabaseGuardError("Missing banking schema or unexpected owner.")
     if role == MIGRATOR:
-        if db.exec_driver_sql("SELECT version_num FROM public.alembic_version").scalars().all() != [REVISION]:
-            raise DatabaseGuardError("Expected revision " + REVISION)
+        # Development may still be on the banking revision until its separate upgrade.
+        expected = INVESTIGATION_REVISION if test or "investigations" in owners else BANKING_REVISION
+        if db.exec_driver_sql("SELECT version_num FROM public.alembic_version").scalars().all() != [expected]:
+            raise DatabaseGuardError("Expected revision " + expected)
+        if expected == INVESTIGATION_REVISION and owners.get("investigations") != MIGRATOR:
+            raise DatabaseGuardError("Missing investigations table or unexpected owner.")
     if db.scalar(text("""
         SELECT has_schema_privilege('disputeiq_app', 'public', 'CREATE')
             OR has_table_privilege('disputeiq_app', 'public.alembic_version', 'SELECT')

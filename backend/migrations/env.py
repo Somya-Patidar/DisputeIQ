@@ -1,31 +1,12 @@
 from alembic import command, context
 from alembic.util import CommandError
-from sqlalchemy import Connection, inspect, select
 
-from app.db import models  # Register every banking table before comparison.
+from app.db import models  # Register all application mappings before comparison.
 from app.db.base import Base
 from migrations.database import MIGRATOR, DatabaseGuardError, guarded_connection
+from migrations.schema import check_test_schema
 
 target_metadata = Base.metadata
-
-
-def check_test_schema(connection: Connection, *, downgrade: bool) -> None:
-    tables = set(inspect(connection).get_table_names(schema="public"))
-    banking = set(target_metadata.tables)
-    if tables - banking - {"alembic_version"}:
-        raise CommandError("Unexpected tables in disputeiq_test.")
-    if not downgrade:
-        return
-    if tables != banking | {"alembic_version"}:
-        raise CommandError("Expected the complete test schema before downgrade.")
-
-    # Hold the locks through the DDL so no writer can race the empty-table check.
-    for table in target_metadata.sorted_tables:
-        connection.exec_driver_sql(
-            f"LOCK TABLE public.{table.name} IN ACCESS EXCLUSIVE MODE NOWAIT"
-        )
-        if connection.scalar(select(1).select_from(table).limit(1)):
-            raise CommandError("Refusing to downgrade a populated test database.")
 
 
 def run_online() -> None:

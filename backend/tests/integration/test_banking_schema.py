@@ -16,8 +16,8 @@ from app.db.base import Base
 from migrations.database import APP, MIGRATOR, DatabaseGuardError, guarded_connection
 
 pytestmark = [pytest.mark.integration, pytest.mark.banking]
-TABLES = Base.metadata.tables
-REVISION = "716314628ebb"
+TABLES = models.BANKING_TABLES
+REVISION = "bad661726a74"
 
 
 @contextmanager
@@ -44,18 +44,21 @@ def test_catalog(migrator: Connection) -> None:
         SELECT tablename, tableowner FROM pg_tables WHERE schemaname = 'public'
     """)).all())
     assert owners.pop("alembic_version") == MIGRATOR
-    assert set(owners) == set(TABLES) and len(owners) == 10
+    assert set(owners) == set(Base.metadata.tables)
+    assert set(TABLES) == set(ROWS) and len(TABLES) == 10
+    banking = {"names": list(TABLES)}
     assert set(owners.values()) == {MIGRATOR}
     assert migrator.scalar(text("""
         SELECT count(*) FROM pg_attribute a JOIN pg_class t ON t.oid = a.attrelid
         WHERE t.relnamespace = 'public'::regnamespace AND t.relkind = 'r'
-          AND t.relname <> 'alembic_version' AND a.attnum > 0 AND NOT a.attisdropped
-    """)) == 80
+          AND t.relname = ANY(:names) AND a.attnum > 0 AND NOT a.attisdropped
+    """), banking) == 80
     constraints = migrator.execute(text("""
         SELECT contype, cardinality(conkey), conname FROM pg_constraint
         WHERE connamespace = 'public'::regnamespace
-          AND conrelid <> 'public.alembic_version'::regclass
-    """)).all()
+          AND conrelid IN (SELECT oid FROM pg_class WHERE relnamespace = 'public'::regnamespace
+                           AND relname = ANY(:names))
+    """), banking).all()
     assert Counter(kind for kind, _, _ in constraints) == {"p": 10, "f": 16, "u": 5, "c": 36}
     assert sum(kind == "f" and size == 2 for kind, size, _ in constraints) == 6
     assert {name for _, _, name in constraints} == {
@@ -64,9 +67,10 @@ def test_catalog(migrator: Connection) -> None:
     indexes = migrator.scalars(text("""
         SELECT i.relname FROM pg_index idx JOIN pg_class i ON i.oid = idx.indexrelid
         WHERE i.relnamespace = 'public'::regnamespace AND idx.indisvalid
-          AND idx.indrelid <> 'public.alembic_version'::regclass
+          AND idx.indrelid IN (SELECT oid FROM pg_class WHERE relnamespace = 'public'::regnamespace
+                              AND relname = ANY(:names))
           AND NOT EXISTS (SELECT FROM pg_constraint WHERE conindid = i.oid)
-    """)).all()
+    """), banking).all()
     assert len(indexes) == 7
     assert set(indexes) == {index.name for table in TABLES.values() for index in table.indexes}
     assert migrator.scalar(text("SELECT extversion FROM pg_extension WHERE extname = 'vector'"))
@@ -157,7 +161,7 @@ def insert_copy(db: Connection, name: str, number: int, **changes: object) -> No
 @pytest.fixture(scope="module")
 def linked(migrator: Connection) -> Connection:
     # The module connection is never committed. Closing it rolls back all fixtures.
-    for table in TABLES.values():
+    for table in Base.metadata.tables.values():
         if migrator.scalar(select(1).select_from(table).limit(1)):
             pytest.fail("Banking fixtures require empty tables in disputeiq_test.")
     for name, row in ROWS.items():

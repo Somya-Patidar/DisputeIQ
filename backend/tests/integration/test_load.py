@@ -6,6 +6,7 @@ import pytest
 from sqlalchemy import Connection, event, func, select
 from sqlalchemy.exc import DBAPIError
 
+from app.db.base import Base
 from migrations.database import APP, MIGRATOR, DatabaseGuardError, guarded_connection
 from scripts.generation.dataset import generate_dataset
 from scripts.generation.load import OPTIONS, TABLES, Rows, development_rows, provision
@@ -28,7 +29,7 @@ def db() -> Iterator[Connection]:
 
 
 def assert_empty(db: Connection) -> None:
-    for table in TABLES:
+    for table in Base.metadata.tables.values():
         assert db.scalar(select(func.count()).select_from(table)) == 0
 
 
