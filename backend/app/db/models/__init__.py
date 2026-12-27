@@ -5,6 +5,7 @@ from types import MappingProxyType
 from sqlalchemy.schema import sort_tables
 
 from .disputes import Dispute
+from .investigations import Investigation
 from .master import Card, Customer, Merchant
 from .payments import Authorization, ClearingRecord, Transaction
 from .reconciliation import LedgerEntry, Refund, Reversal
@@ -24,6 +25,7 @@ __all__ = [
     "ClearingRecord",
     "Customer",
     "Dispute",
+    "Investigation",
     "LedgerEntry",
     "Merchant",
     "Refund",

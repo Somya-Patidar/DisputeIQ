@@ -11,11 +11,11 @@ from sqlalchemy.pool import NullPool
 from app.config import Settings
 from app.db.models import SORTED_BANKING_TABLES
 from migrations.database import APP, MIGRATOR, DatabaseGuardError, MigrationSettings, verify_identity
+from migrations.schema import BANKING_REVISION, INVESTIGATION_REVISION
 
 from .dataset import Dataset, generate_dataset
 from .validate import fingerprint, validate
 
-REVISION = "716314628ebb"
 CUTOFF = datetime(2026, 1, 10, 12, 30, tzinfo=UTC)
 OPTIONS = dict(reference_time=CUTOFF, cases_per_scenario=20, history_min=3, history_max=10)
 # Pin the approved generator output, including partition membership and associations.
@@ -87,8 +87,12 @@ def _guard(db: Connection, role: str, *, test: bool) -> None:
     if len(required) != 11 or any(owners.get(name) != MIGRATOR for name in required):
         raise DatabaseGuardError("Missing banking schema or unexpected owner.")
     if role == MIGRATOR:
-        if db.exec_driver_sql("SELECT version_num FROM public.alembic_version").scalars().all() != [REVISION]:
-            raise DatabaseGuardError("Expected revision " + REVISION)
+        # Development may still be on the banking revision until its separate upgrade.
+        expected = INVESTIGATION_REVISION if test or "investigations" in owners else BANKING_REVISION
+        if db.exec_driver_sql("SELECT version_num FROM public.alembic_version").scalars().all() != [expected]:
+            raise DatabaseGuardError("Expected revision " + expected)
+        if expected == INVESTIGATION_REVISION and owners.get("investigations") != MIGRATOR:
+            raise DatabaseGuardError("Missing investigations table or unexpected owner.")
     if db.scalar(text("""
         SELECT has_schema_privilege('disputeiq_app', 'public', 'CREATE')
             OR has_table_privilege('disputeiq_app', 'public.alembic_version', 'SELECT')

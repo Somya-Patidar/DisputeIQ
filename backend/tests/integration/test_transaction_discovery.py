@@ -25,7 +25,7 @@ CONTEXT = InvestigationContext(customer_id=UUID(int=1), employee_id=UUID(int=3),
 def db() -> Iterator[Connection]:
     with guarded_connection(MIGRATOR, test=True) as conn:
         assert conn.scalars(text("SELECT version_num FROM public.alembic_version")).all() == [
-            "716314628ebb"
+            "bad661726a74"
         ]
         for table in Base.metadata.tables.values():
             assert conn.scalar(select(1).select_from(table).limit(1)) is None

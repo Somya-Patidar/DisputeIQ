@@ -11,7 +11,7 @@ DisputeIQ is a simulated tool for issuing-bank employees investigating domestic 
 | Frontend | A responsive React and TypeScript shell built with Vite, Tailwind CSS and shadcn/ui. It makes no backend requests. |
 | Backend | FastAPI serves `GET /health` independently of database configuration and availability. |
 | Database | SQLAlchemy and Psycopg 3 provide pooled PostgreSQL connections. Opt-in tests verify the development database, application role, pgvector and connection release. |
-| Banking models | Ten SQLAlchemy mappings and an initial Alembic migration. PostgreSQL constraints, runtime permissions and a migration round-trip were verified on `disputeiq_test`. Both local databases were verified at revision `716314628ebb`. |
+| Banking models | Ten SQLAlchemy mappings and an initial Alembic migration. PostgreSQL constraints, runtime permissions and a migration round-trip were verified on `disputeiq_test`. A separate investigation mapping and migration were verified on `disputeiq_test` at `bad661726a74`. |
 | Synthetic data | Deterministic generation, validation and transactional development loading. Read-only verification matched 13,414 rows and all 400 development cases reconciled across 25 scenarios. |
 
 ## Run locally
@@ -80,11 +80,13 @@ except Exception:
 PY
 ```
 
-## Banking migrations
+## Database migrations
 
 The backend lockfile includes Alembic. Revision `716314628ebb` defines ten banking tables. It grants `disputeiq_app` only `SELECT` on those tables. Its downgrade revokes that grant before dropping the tables. PostgreSQL extension management stays with the administrator.
 
-From the repository root, inspect the revision and render both directions without a database or credentials. Keep `--sql` on both commands to prevent execution.
+Revision `bad661726a74` adds only `investigations`. The runtime role can read rows, insert the ID, customer, employee, snapshot and complaint, and update only execution status, completion time, financial summaries, outcome and failure code. Omit all other fields on insert. PostgreSQL sets the creation time and initial running status. No banking grants change.
+
+From the repository root, inspect the revisions and render both directions without a database or credentials. Keep `--sql` on every upgrade and downgrade command in this block to prevent execution.
 
 ```bash
 cd backend
@@ -92,6 +94,7 @@ source .venv/bin/activate
 python -m alembic history
 python -m alembic heads
 python -m alembic upgrade head --sql
+python -m alembic downgrade head:716314628ebb --sql
 python -m alembic downgrade 716314628ebb:base --sql
 ```
 
@@ -118,12 +121,13 @@ First confirm the test database has no unrelated tables or data. From `backend/`
 ```bash
 python -m alembic -x target=test upgrade head
 python -m alembic -x target=test current
+python -m alembic -x target=test check
 python -W error -m pytest -q -m banking
 ```
 
-Expect `716314628ebb (head)`. The banking tests require empty tables. They use the migrator for transactional fixtures and the application role for permission checks. Savepoints isolate cases and closing the outer connection rolls back the fixtures. Pytest never runs migrations.
+Expect `bad661726a74 (head)`. The tests require empty tables and exclusive use of the test database. Most fixtures roll back. To exercise a real runtime insert across two separate logins, the ORM permission test commits one synthetic customer with a fresh UUID, rolls back the investigation rows and removes only its own customer in cleanup. Inspect the test database if the process is interrupted. Pytest never runs migrations.
 
-For a separate **destructive round-trip** on the empty, dedicated test database only, stop other test runs and verify the schema and data first. The online CLI downgrade locks and checks the banking tables for rows before dropping them. At base, check that only the empty Alembic tracking table remains and pgvector is still installed before reapplying.
+For a separate **destructive round-trip** on the empty, dedicated test database only, stop other test runs and verify the schema and data first. The online CLI downgrade locks and checks every application table at the installed revision for rows. Use `python -m alembic -x target=test downgrade 716314628ebb` to roll back just the investigation table. At base, check that only the empty Alembic tracking table remains and pgvector is still installed before reapplying.
 
 ```bash
 python -m alembic -x target=test downgrade base
@@ -176,7 +180,7 @@ DISPUTEIQ_TEST_CASES_PER_SCENARIO=20 backend/.venv/bin/python -W error -m pytest
 
 ### Populate and verify local development banking data
 
-Use the locked Python 3.12 environment and the local database settings above. Both URLs must specify `127.0.0.1:5432`, database `disputeiq` and no query parameters. The loader requires the ten banking tables in `public` at revision `716314628ebb`. On a freshly provisioned empty development database, first run `python -m alembic upgrade head` from `backend/` with its environment active. This applies the schema permanently. Test migrations use the separate test selector described above.
+Use the locked Python 3.12 environment and the local database settings above. Both URLs must specify `127.0.0.1:5432`, database `disputeiq` and no query parameters. The loader requires the ten banking tables in `public`. Development may use `716314628ebb` without investigations or `bad661726a74` with investigations. Test provisioning requires the latter. Investigation rows are excluded from banking comparisons and writes. On a freshly provisioned empty development database, first run `python -m alembic upgrade head` from `backend/` with its environment active. This applies the schema permanently. Test migrations use the separate test selector described above.
 
 From the repository root, run the read-only checks below. On a populated baseline both should report an exact match. On an empty database the preflight reports ten empty tables and verification fails until provisioned.
 

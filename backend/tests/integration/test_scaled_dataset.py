@@ -23,7 +23,7 @@ def test_scaled_dataset_rollback() -> None:
     counts = {table.name: select(func.count()).select_from(table) for table in Base.metadata.tables.values()}
     with guarded_connection(MIGRATOR, test=True) as connection:
         assert connection.scalars(text("SELECT version_num FROM public.alembic_version")).all() == [
-            "716314628ebb"
+            "bad661726a74"
         ]
         assert all(connection.scalar(q) == 0 for q in counts.values())
         savepoint = connection.begin_nested()

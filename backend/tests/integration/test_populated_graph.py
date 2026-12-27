@@ -74,7 +74,7 @@ def test_populated_graph(mode: str) -> None:
         conn.exec_driver_sql("SET TRANSACTION READ WRITE")
         verify_identity(conn, MIGRATOR, test=True)
         revision = conn.exec_driver_sql("SELECT version_num FROM public.alembic_version")
-        assert revision.scalar_one() == "716314628ebb"
+        assert revision.scalar_one() == "bad661726a74"
         _empty(conn)
         conn.exec_driver_sql("SAVEPOINT fixtures")
         for bank in (owner, other):

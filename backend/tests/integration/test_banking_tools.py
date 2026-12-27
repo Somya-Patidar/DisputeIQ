@@ -50,7 +50,7 @@ def records() -> Iterator[tuple[Connection, dict[str, BankingRecords]]]:
     cases = {group.answers[k].scenario: bank for k, bank in group.banking.items()}
     with guarded_connection(MIGRATOR, test=True) as db:
         assert db.scalars(text("SELECT version_num FROM public.alembic_version")).all() == [
-            "716314628ebb"
+            "bad661726a74"
         ]
         for table in Base.metadata.tables.values():
             assert db.scalar(select(1).select_from(table).limit(1)) is None

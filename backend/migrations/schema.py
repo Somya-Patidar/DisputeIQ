@@ -1,0 +1,46 @@
+"""Check the installed test revision before Alembic changes any tables."""
+
+from alembic.util import CommandError
+from sqlalchemy import Connection, select
+
+from app.db.base import Base
+from app.db.models import BANKING_TABLES
+from migrations.database import MIGRATOR
+
+BANKING_REVISION = "716314628ebb"
+INVESTIGATION_REVISION = "bad661726a74"
+
+
+def check_test_schema(connection: Connection, *, downgrade: bool) -> None:
+    owners = dict(connection.exec_driver_sql(
+        "SELECT tablename, tableowner FROM pg_catalog.pg_tables WHERE schemaname = 'public'"
+    ).all())
+    if not owners and not downgrade:
+        return  # Fresh test database.
+    if owners.get("alembic_version") != MIGRATOR or set(owners.values()) != {MIGRATOR}:
+        raise CommandError("Missing version table or unexpected test table owner.")
+    connection.exec_driver_sql("LOCK TABLE public.alembic_version IN EXCLUSIVE MODE NOWAIT")
+    revisions = tuple(connection.exec_driver_sql(
+        "SELECT version_num FROM public.alembic_version"
+    ).scalars())
+    expected = {
+        (): set(),
+        (BANKING_REVISION,): set(BANKING_TABLES),
+        (INVESTIGATION_REVISION,): set(BANKING_TABLES) | {"investigations"},
+    }.get(revisions)
+    if expected is None or set(owners) != expected | {"alembic_version"}:
+        raise CommandError("Unexpected test revision or missing or unexpected tables.")
+    if not downgrade:
+        return
+    if not expected:
+        raise CommandError("No installed test revision to downgrade.")
+
+    # Hold the locks through the DDL, including on tables retained by a partial downgrade.
+    for table in Base.metadata.sorted_tables:
+        if table.name not in expected:
+            continue
+        connection.exec_driver_sql(
+            f"LOCK TABLE public.{table.name} IN ACCESS EXCLUSIVE MODE NOWAIT"
+        )
+        if connection.scalar(select(1).select_from(table).limit(1)):
+            raise CommandError("Refusing to downgrade a populated test database.")
