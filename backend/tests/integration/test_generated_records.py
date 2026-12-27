@@ -6,7 +6,7 @@ from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
 from app.db.base import Base
-from app.db.models import LedgerEntry
+from app.db.models import BANKING_TABLES, LedgerEntry
 from migrations.database import MIGRATOR, guarded_connection
 from scripts.generation import duplicates, failed_payments, refunds
 from scripts.generation.common import BankingRecords
@@ -33,12 +33,14 @@ def test_generated_rows_round_trip_in_savepoint() -> None:
     with guarded_connection(MIGRATOR, test=True) as connection:
         revision = connection.scalars(text("SELECT version_num FROM public.alembic_version"))
         assert revision.all() == ["716314628ebb"]
-        counts = {
+        all_counts = {
             name: select(func.count()).select_from(table)
             for name, table in Base.metadata.tables.items()
         }
-        for query in counts.values():
+        for query in all_counts.values():
             assert connection.scalar(query) == 0
+
+        counts = {name: all_counts[name] for name in BANKING_TABLES}
 
         # Bind to the already verified transaction. Closing the session rolls back
         # its savepoint. The outer connection also closes without a commit.
@@ -115,5 +117,5 @@ def test_generated_rows_round_trip_in_savepoint() -> None:
                     purchase.amount, answer.reversal_credit,
                     answer.refund_credit - answer.unmatched, answer.unmatched,
                 )
-        for query in counts.values():
+        for query in all_counts.values():
             assert connection.scalar(query) == 0

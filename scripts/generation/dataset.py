@@ -8,7 +8,7 @@ from typing import Literal
 from uuid import UUID
 
 from app.db.base import Base
-from app.db.models import Merchant
+from app.db.models import BANKING_TABLES, Merchant
 
 from . import duplicates, failed_payments, refunds
 from .common import (
@@ -59,7 +59,7 @@ class Evaluation:
 @dataclass
 class Dataset:
     banking: dict[str, list[Base]] = field(
-        default_factory=lambda: {name: [] for name in Base.metadata.tables}
+        default_factory=lambda: {name: [] for name in BANKING_TABLES}
     )
     complaints: dict[UUID, Complaint] = field(default_factory=dict)
     policies: dict[UUID, Policy] = field(default_factory=dict)

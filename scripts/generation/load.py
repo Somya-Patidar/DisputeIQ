@@ -9,7 +9,7 @@ from sqlalchemy import Connection, create_engine, func, make_url, select, text
 from sqlalchemy.pool import NullPool
 
 from app.config import Settings
-from app.db.base import Base
+from app.db.models import SORTED_BANKING_TABLES
 from migrations.database import APP, MIGRATOR, DatabaseGuardError, MigrationSettings, verify_identity
 
 from .dataset import Dataset, generate_dataset
@@ -20,7 +20,7 @@ CUTOFF = datetime(2026, 1, 10, 12, 30, tzinfo=UTC)
 OPTIONS = dict(reference_time=CUTOFF, cases_per_scenario=20, history_min=3, history_max=10)
 # Pin the approved generator output, including partition membership and associations.
 BASELINE = "0118b8be4a08b97f17a064a3bb97b979819a6e4f628aa3c0f21838b4c0ec7898"
-TABLES = Base.metadata.sorted_tables
+TABLES = SORTED_BANKING_TABLES
 Rows = dict[str, list[dict[str, object]]]
 
 

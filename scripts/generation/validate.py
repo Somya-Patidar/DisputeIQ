@@ -10,8 +10,7 @@ from resource import RUSAGE_SELF, getrusage
 from time import perf_counter
 from uuid import UUID
 
-from app.db.base import Base
-from app.db.models import Transaction
+from app.db.models import BANKING_TABLES, Transaction
 
 from .common import ExpectedOutcome, Receipt
 from .dataset import SCENARIOS, Dataset, Observation, generate_dataset
@@ -24,8 +23,10 @@ ZERO = Decimal("0.00")
 def fingerprint(data: Dataset) -> str:
     """Include every mapped value, collection order and all offline metadata."""
     digest = sha256()
-    for name in sorted(data.banking):
-        columns = Base.metadata.tables[name].columns
+    if data.banking.keys() != BANKING_TABLES.keys():
+        raise ValueError("Unexpected banking table membership")
+    for name in sorted(BANKING_TABLES):
+        columns = BANKING_TABLES[name].columns
         for row in data.banking[name]:
             values = tuple(getattr(row, c.key) for c in columns)
             digest.update(repr((name, values)).encode())
@@ -37,7 +38,7 @@ def fingerprint(data: Dataset) -> str:
 
 def _index(data: Dataset, cutoff: datetime) -> dict:
     # Index every table by its UUID. Verify even optional composite links when present.
-    tables = Base.metadata.tables
+    tables = BANKING_TABLES
     assert data.banking.keys() == tables.keys()
     ids = set(data.private) | {case.group_id for case in data.private.values()}
     indexes = {}

@@ -7,6 +7,7 @@ import pytest
 from sqlalchemy import func, select, text
 
 from app.db.base import Base
+from app.db.models import SORTED_BANKING_TABLES
 from migrations.database import MIGRATOR, guarded_connection
 from scripts.generation.dataset import generate_dataset
 from scripts.generation.validate import validate
@@ -19,8 +20,7 @@ def test_scaled_dataset_rollback() -> None:
     cutoff = datetime(2026, 1, 10, 12, 30, tzinfo=UTC)
     data = generate_dataset(seed=42, reference_time=cutoff, cases_per_scenario=count)
     validate(data, reference_time=cutoff, cases_per_scenario=count)
-    tables = Base.metadata.sorted_tables
-    counts = {table.name: select(func.count()).select_from(table) for table in tables}
+    counts = {table.name: select(func.count()).select_from(table) for table in Base.metadata.tables.values()}
     with guarded_connection(MIGRATOR, test=True) as connection:
         assert connection.scalars(text("SELECT version_num FROM public.alembic_version")).all() == [
             "716314628ebb"
@@ -28,7 +28,7 @@ def test_scaled_dataset_rollback() -> None:
         assert all(connection.scalar(q) == 0 for q in counts.values())
         savepoint = connection.begin_nested()
         try:
-            for table in tables:
+            for table in SORTED_BANKING_TABLES:
                 rows = data.banking[table.name]
                 values = [{c.key: getattr(row, c.key) for c in table.columns} for row in rows]
                 connection.execute(table.insert(), values)
