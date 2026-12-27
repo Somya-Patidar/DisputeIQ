@@ -13,11 +13,12 @@ from google import genai
 from google.genai import types
 from sqlalchemy import Connection, event, select
 
-from app.agent.graph import run_investigation
+from app.agent.graph import InvestigationOutcome, run_investigation
 from app.config import LLMSettings
 from app.db.base import Base
-from app.db.models import Dispute, Transaction
+from app.db.models import Customer, Dispute, Investigation, Transaction
 from app.investigations.contracts import Complaint, InvestigationContext, InvestigationInput, Receipt
+from app.investigations.persistence import deserialize_outcome, resolve_citation, serialize_outcome
 from migrations.database import APP, MIGRATOR, guarded_connection, verify_identity
 from scripts.generation.common import BankingRecords, _attempt, _masters, _post, _reverse
 
@@ -50,10 +51,39 @@ def _empty(db: Connection) -> None:
         assert db.scalar(select(1).select_from(table).limit(1)) is None
 
 
-@pytest.mark.parametrize("mode", ["corrected", "ambiguous", "timeout", "quota", "refused", "retry"])
+def _round_trip(case: InvestigationInput, out: InvestigationOutcome) -> InvestigationOutcome:
+    # The graph's connection and fixtures are gone. Use a new rollback-only transaction.
+    with guarded_connection(MIGRATOR, test=True) as db:
+        assert db.exec_driver_sql("SELECT version_num FROM public.alembic_version").scalar_one() == "bad661726a74"
+        _empty(db)
+        db.execute(Customer.__table__.insert().values(
+            customer_id=case.context.customer_id, full_name="Synthetic Customer", created_at=START,
+        ))
+        table = Investigation.__table__
+        key = db.scalar(table.insert().values(
+            **case.context.model_dump(), complaint=case.complaint.model_dump(mode="json"),
+            execution_status="completed", created_at=CUTOFF, completed_at=CUTOFF,
+            net_deduction=out.result.net_deduction, outstanding_excess=out.result.outstanding_excess,
+            outcome=serialize_outcome(out),
+        ).returning(table.c.id))
+        stored = db.execute(select(table.c.outcome).where(table.c.id == key)).scalar_one()
+    assert isinstance(stored, dict)
+    restored = deserialize_outcome(stored)
+    assert restored == out
+    return restored
+
+
+@pytest.mark.parametrize("mode", ["corrected", "ambiguous", "indeterminate", "timeout", "quota", "refused", "retry"])
 def test_populated_graph(mode: str) -> None:
     ambiguous = mode == "ambiguous"
     owner, other = _records(ambiguous)
+    if mode == "indeterminate":
+        owner.attempts[0].processing_status = "UNKNOWN"
+        owner.disputes.append(Dispute(
+            dispute_id=UUID(int=17), transaction_id=owner.attempts[0].transaction_id,
+            dispute_reference="owned", category="DUPLICATE", disputed_amount=PRICE,
+            status="OPEN", opened_at=CUTOFF,
+        ))
     case = InvestigationInput(
         context=InvestigationContext(customer_id=owner.customer.customer_id,
                                      employee_id=UUID(int=1), effective_at=CUTOFF),
@@ -89,7 +119,8 @@ def test_populated_graph(mode: str) -> None:
         assert conn.exec_driver_sql("SHOW transaction_isolation").scalar_one() == "repeatable read"
         visible = conn.scalars(select(Transaction.transaction_id)).all()
         assert set(visible) == {tx.transaction_id for tx in owner.attempts + other.attempts}
-        assert conn.scalars(select(Dispute.transaction_id)).all() == [other.attempts[0].transaction_id]
+        disputes = conn.scalars(select(Dispute.transaction_id)).all()
+        assert sorted(disputes) == sorted(d.transaction_id for d in owner.disputes + other.disputes)
         lifecycle.append("reading")
 
     @event.listens_for(engine, "after_cursor_execute")
@@ -165,18 +196,20 @@ def test_populated_graph(mode: str) -> None:
               patch("app.llm.gemini.LLMSettings", return_value=settings),
               patch("app.llm.gemini.genai.Client", side_effect=offline)):
             out = run_investigation(case, engine)
-        calls = 1 if ambiguous else 2
+        calls = 1 if ambiguous or mode == "indeterminate" else 2
         attempts = calls + int(mode in ("timeout", "retry"))
         assert transport.call_count == attempts
         assert lifecycle == ["checkout", "reading", "rollback" if ambiguous else "discard", "released"]
         m = out.metrics
         assert (m.logical_calls, m.api_attempts, m.refinements) == (calls, attempts, 0)
-        reports = 1 if mode in ("timeout", "quota", "ambiguous") else 2
+        reports = 1 if mode in ("timeout", "quota", "ambiguous", "indeterminate") else 2
         assert (m.input_tokens, m.output_tokens, m.total_tokens) == (18 * reports, 7 * reports, 25 * reports)
         assert m.usage_complete == (reports == attempts)
         assert out.result.status == "unresolved"
         assert reads[0][1] == (2 if ambiguous else 1)
+        restored = _round_trip(case, out)
         if ambiguous:
+            assert restored.provenance is None
             assert out.explanation.assessment is None
             assert len(reads) == m.tool_executions == 1
             assert out.fallback_reason == "clarification_required"
@@ -184,6 +217,12 @@ def test_populated_graph(mode: str) -> None:
             assert out.result.net_deduction is out.result.outstanding_excess is None
             return
         assert m.tool_executions == 3
+        if mode == "indeterminate":
+            assert restored.termination_reason == "indeterminate"
+            assert restored.explanation.assessment is None
+            dispute = next(f for f in restored.explanation.facts if f.kind == "dispute")
+            assert resolve_citation(restored, dispute.ref).dispute_ids == (UUID(int=17),)
+            return
         if mode in ("timeout", "quota", "refused"):
             assert out.explanation.source == "fallback" and out.explanation.assessment is None
             assert out.explanation.failure == "generation_failed"
@@ -205,6 +244,14 @@ def test_populated_graph(mode: str) -> None:
         assert len(finding.entry_ids) == len(set(finding.entry_ids)) == 3
         assert finding.entry_ids == tuple(sorted(e.entry_id for e in owner.entries))
         assert finding.reversal_ids == (owner.reversals[0].reversal_id,)
+        for fact in restored.explanation.facts:
+            source = resolve_citation(restored, fact.ref)
+            assert source.transaction_id == owner.attempts[0].transaction_id
+            assert source.dispute_ids == ()
+            if fact.kind == "reversal":
+                assert source.posting_ids == tuple(e.entry_id for e in owner.entries if e.reversal_id)
+            if fact.kind == "balance":
+                assert source.posting_ids == finding.entry_ids
         assert finding.gross_posted_debits == Decimal("62.94")
         assert finding.posted_reversal_credits == Decimal("31.47")
         assert finding.posted_refund_credits == Decimal("0.00")

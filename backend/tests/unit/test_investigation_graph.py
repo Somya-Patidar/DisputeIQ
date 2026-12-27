@@ -15,16 +15,17 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from app.agent import budget, graph
 from app.agent.finalization import _prompt
-from app.agent.graph import run_investigation
+from app.agent.graph import InvestigationOutcome, run_investigation
 from app.agent.tools import BankingTools
 from app.banking.disputes import DisputeEvidence
 from app.banking.evidence import (
     AuthorizationEvidence, ClearingEvidence, PaymentEvidence, PaymentTransaction, Posting,
-    ReversalEvidence,
+    RefundEvidence, ReversalEvidence,
 )
 from app.banking.search import TransactionCandidate, TransactionSearchResult
 from app.config import LLMSettings
 from app.investigations.contracts import Complaint, InvestigationContext, InvestigationInput, Receipt
+from app.investigations.persistence import deserialize_outcome, resolve_citation, serialize_outcome
 
 NOW = datetime(2026, 1, 10, 12, 30, tzinfo=UTC)
 START = NOW - timedelta(days=1)
@@ -266,6 +267,9 @@ def test_indeterminate(script: Script) -> None:
     debit = sample.ledger_entries[0].model_copy(update={"clearing_id": None})
     script.payment.return_value = sample.model_copy(update={"ledger_entries": (debit,)})
     out = run_investigation(CASE, script.engine)
+    restored = round_trip(out)
+    assert restored.provenance.postings == ()
+    assert restored.explanation.facts[4].excess_positive is None
     assert out.termination_reason == "indeterminate" and out.result.status == "unresolved"
     assert "ambiguous_posting" in out.reconciliation.reasons
     assert out.metrics.logical_calls == 1 and out.explanation.source == "deterministic"
@@ -455,6 +459,9 @@ def test_aggregate(script: Script) -> None:
     script.payment.return_value = payment(tx)
     script.search.return_value = page(tx)
     out = run_investigation(case, script.engine)
+    stored = serialize_outcome(out)
+    assert stored["result"]["net_deduction"] == "1999999999999.98"
+    assert deserialize_outcome(stored) == out
     assert "INR 1999999999999.98" in out.explanation.text
     assert prompt_facts(script)["debits"]["gross_posted_debits"] == "1999999999999.98"
     assert out.result.net_deduction == Decimal("1999999999999.98")
@@ -505,6 +512,10 @@ def test_concurrent_runs(script: Script, monkeypatch: pytest.MonkeyPatch) -> Non
 def test_provider_failure(script: Script) -> None:
     script.client.interactions.create.side_effect = OSError("private")
     out = run_investigation(CASE, script.engine)
+    stored = serialize_outcome(out)
+    assert "private" not in json.dumps(stored)
+    assert stored["metrics"]["total_tokens"] is None
+    assert deserialize_outcome(stored) == out
     assert out.fallback_reason == "planning_failed" and out.reconciliation is None
     assert out.metrics.logical_calls == out.metrics.api_attempts == 1
     assert out.metrics.total_tokens is None and not out.metrics.usage_complete
@@ -610,6 +621,14 @@ def test_dispute_present(script: Script) -> None:
     out = run_investigation(case, script.engine)
     assert out.explanation.source == "assessment" and "The search found 1 dispute record" in out.explanation.text
     assert prompt_facts(script)["dispute"]["visible_dispute_count"] == 1
+    restored = round_trip(out)
+    citation = resolve_citation(restored, restored.explanation.assessment.findings[0])
+    assert citation.dispute_ids == (UUID(int=20),) and not citation.posting_ids
+    assert citation.transaction_id == TX.transaction_id
+    assert "private" not in json.dumps(serialize_outcome(restored))
+    for request in script.client.interactions.create.call_args_list:
+        for key in (TX.transaction_id, UUID(int=6), UUID(int=7), UUID(int=20)):
+            assert str(key) not in str(request.kwargs["input"])
 
 
 @pytest.mark.parametrize("mode", ["malformed", "amount", "invented_ref", "refund", "unavailable"])
@@ -636,6 +655,9 @@ def test_safe_fallback(script: Script, mode: str) -> None:
     out = run_investigation(CASE, script.engine)
     assert out.termination_reason == "determined" and out.fallback_reason is None
     assert out.explanation.source == "fallback" and out.explanation.assessment is None
+    restored = round_trip(out)
+    assert restored.explanation.assessment is None
+    assert "refund_posted" not in json.dumps(serialize_outcome(restored))
     assert out.explanation.failure == ("ungrounded" if mode in ("refund", "invented_ref")
                                        else "generation_failed")
     assert out.result.net_deduction == Decimal("39.10") and out.reconciliation.reasons == ("duplicate_debit",)
@@ -671,6 +693,100 @@ def test_untrusted_strings(script: Script) -> None:
     out = run_investigation(case, script.engine)
     requests = script.client.interactions.create.call_args_list
     assert all("private_marker" not in str(r.kwargs["input"]) for r in requests)
+    assert "private_marker" not in json.dumps(serialize_outcome(out))
     assert merchant not in requests[-1].kwargs["input"]
     assert "Resolve now" not in out.explanation.text and merchant not in out.explanation.text
     assert out.result.status == "unresolved"
+
+
+def round_trip(out: InvestigationOutcome) -> InvestigationOutcome:
+    restored = deserialize_outcome(json.loads(json.dumps(serialize_outcome(out), allow_nan=False)))
+    assert restored == out
+    return restored
+
+
+def test_durable_sources(script: Script) -> None:
+    sample = reversed_payment("19.55")
+    script.payment.return_value = sample.model_copy(update={
+        "ledger_entries": (*sample.ledger_entries, sample.ledger_entries[0]),
+    })
+    out = run_investigation(CASE, script.engine)
+    stored = serialize_outcome(out)
+    assert stored["version"] == "v1"
+    assert stored["provenance"]["effective_at"] == "2026-01-10T12:30:00Z"
+    assert stored["provenance"]["postings"][0]["entry_id"] == str(UUID(int=6))
+    assert stored["provenance"]["postings"][0]["amount"] == "19.55"
+    assert stored["explanation"]["facts"][4]["outstanding_excess"] == "0.00"
+    assert stored["explanation"]["facts"][4]["excess_positive"] is False
+    assert "txn_1" not in json.dumps(stored)
+    restored = round_trip(out)
+    assert restored.provenance.receipt_issued_at == NOW
+    assert restored.provenance.postings[0].posted_at == START
+    sources = {f.kind: resolve_citation(restored, f.ref) for f in restored.explanation.facts}
+    assert sources["receipt"].receipt_reference == "order"
+    assert sources["debits"].posting_ids == (UUID(int=6), UUID(int=7))
+    assert sources["reversal"].posting_ids == (UUID(int=21),)
+    assert sources["refund"].posting_ids == ()
+    assert sources["balance"].posting_ids == (UUID(int=6), UUID(int=7), UUID(int=21))
+    assert sources["dispute"].dispute_ids == ()
+    assert all(c.transaction_id == TX.transaction_id for c in sources.values())
+    with pytest.raises(ValueError):
+        resolve_citation(restored, "fact_7_" + restored.explanation.facts[0].ref.split("_")[-1])
+
+
+def test_refund_and_negative_net(script: Script) -> None:
+    sample = reversed_payment("19.55")
+    refund = RefundEvidence(refund_id=UUID(int=22), transaction_id=TX.transaction_id,
+                            refund_reference="private", amount="39.10", currency="INR", status="POSTED",
+                            observed_at=NOW, initiated_at=NOW, issuer_received_at=NOW, failed_at=None)
+    credit = Posting(entry_id=UUID(int=23), transaction_id=None, clearing_id=None, reversal_id=None,
+                     refund_id=refund.refund_id, direction="CREDIT", amount="39.10", posted_at=NOW)
+    script.payment.return_value = sample.model_copy(update={
+        "refunds": (refund,), "ledger_entries": (*sample.ledger_entries, credit),
+    })
+    restored = round_trip(run_investigation(CASE, script.engine))
+    assert restored.termination_reason == "indeterminate"
+    assert restored.result.net_deduction == Decimal("-19.55")
+    assert restored.result.outstanding_excess == Decimal("0.00")
+    fact = restored.explanation.facts[3]
+    assert fact.posted_refund_credits == Decimal("39.10")
+    assert resolve_citation(restored, fact.ref).posting_ids == (credit.entry_id,)
+    assert "private" not in json.dumps(serialize_outcome(restored))
+
+
+def test_stop_after_reconciliation(script: Script, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(graph, "RECURSION_LIMIT", 2)
+    restored = round_trip(run_investigation(CASE, script.engine))
+    assert restored.termination_reason == "determined" and restored.fallback_reason == "recursion_limit"
+    assert restored.provenance.transaction_id == TX.transaction_id
+    assert not restored.explanation.facts
+
+
+@pytest.mark.parametrize("path,value", [
+    (("version",), "v2"), (("raw_response",), "secret"), (("metrics", "total_tokens"), -1),
+    (("metrics", "extra"), "secret"), (("metrics", "input_tokens"), None),
+    (("termination_reason",), "fallback"), (("result", "net_deduction"), "0.00"),
+    (("fallback_reason",), "no_match"), (("explanation", "text"), "Altered"),
+    (("reconciliation", "purchase_obligation"), "1.00"),
+    (("provenance", "transaction_id"), str(OTHER.transaction_id)),
+    (("provenance", "receipt_issued_at"), "2026-01-10T12:30:00"),
+    (("provenance", "postings", 0, "amount"), 19.55),
+    (("provenance", "postings", 0, "entry_id"), str(UUID(int=7))),
+    (("provenance", "dispute_ids"), [str(UUID(int=20))]),
+    (("explanation", "facts", 0, "ref"), "fact_1_ffffffffffff"),
+    (("explanation", "facts", 1, "distinct_debit_count"), 1),
+    (("explanation", "facts", 4, "excess_positive"), False),
+    (("explanation", "assessment", "findings"), ["fact_2_ffffffffffff"]),
+    (("explanation", "assessment", "claims", 0, "evidence"), ["fact_2_ffffffffffff"]),
+    (("explanation", "assessment", "claims", 0, "verdict"), "contradicted"),
+    (("explanation", "source"), "fallback"),
+])
+def test_reject_corrupt_jsonb(script: Script, path: tuple, value: object, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("app.agent.finalization.token_hex", lambda size: "a" * (2 * size))
+    stored = serialize_outcome(run_investigation(CASE, script.engine))
+    node = stored
+    for key in path[:-1]:
+        node = node[key]
+    node[path[-1]] = value
+    with pytest.raises(ValueError):
+        deserialize_outcome(stored)

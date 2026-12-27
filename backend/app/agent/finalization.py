@@ -96,18 +96,24 @@ def project(complaint: Complaint, payment: PaymentEvidence, disputes: tuple[Disp
     counted = set(result.entry_ids)
     debits = {e.entry_id for e in payment.ledger_entries
               if e.entry_id in counted and e.direction == "DEBIT"}
+    return project_facts(scope, complaint.receipts[0].amount, len(debits), len(disputes), result)
+
+
+def project_facts(scope: str, receipt_amount: Decimal, debit_count: int, dispute_count: int,
+                  result: ReconciliationResult) -> tuple[Fact, ...]:
+    """Build the same scoped facts from live or persisted evidence counts."""
     reversal = result.posted_reversal_credits
     refund = result.posted_refund_credits
     known = result.determination == "determined"
     excess = result.outstanding_excess
-    debit_label = "posted debit" if len(debits) == 1 else "posted debits"
-    dispute_label = "dispute record" if len(disputes) == 1 else "dispute records"
+    debit_label = "posted debit" if debit_count == 1 else "posted debits"
+    dispute_label = "dispute record" if dispute_count == 1 else "dispute records"
     return (
         Fact(f"fact_1_{scope}", "receipt", "observed",
-             f"The receipt shows {_money(complaint.receipts[0].amount)}."),
+             f"The receipt shows {_money(receipt_amount)}."),
         _Debits(f"fact_2_{scope}", "debits", "observed",
-                f"The calculation includes {len(debits)} {debit_label} totaling {_money(result.gross_posted_debits)}.",
-                len(debits), result.gross_posted_debits),
+                f"The calculation includes {debit_count} {debit_label} totaling {_money(result.gross_posted_debits)}.",
+                debit_count, result.gross_posted_debits),
         _Reversal(f"fact_3_{scope}", "reversal", "observed" if reversal else "not_verified",
                   f"Posted reversal credits total {_money(reversal)}." if reversal else
                   "No reversal credit was verified for this payment.", reversal),
@@ -119,9 +125,9 @@ def project(complaint: Complaint, payment: PaymentEvidence, disputes: tuple[Disp
                  f"The outstanding excess is {_money(excess)}.",
                  result.purchase_obligation, result.net_deduction, excess,
                  None if excess is None else excess > 0),
-        _Disputes(f"fact_6_{scope}", "dispute", "observed" if disputes else "not_verified",
-                  f"The search found {len(disputes)} {dispute_label} for this payment." if disputes else
-                  "No dispute record was visible for this payment.", len(disputes)),
+        _Disputes(f"fact_6_{scope}", "dispute", "observed" if dispute_count else "not_verified",
+                  f"The search found {dispute_count} {dispute_label} for this payment." if dispute_count else
+                  "No dispute record was visible for this payment.", dispute_count),
     )
 
 

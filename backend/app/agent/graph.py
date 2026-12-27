@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from time import monotonic
 from typing import Literal, TypedDict
+from uuid import UUID
 
 from google.genai import interactions
 from langgraph.errors import GraphRecursionError
@@ -18,15 +19,25 @@ from app.agent.budget import BudgetExhausted, InvestigationBudget, Metrics
 from app.agent.finalization import Explanation, explain, minimize
 from app.agent.tools import TOOLS, BankingTools, Discovery
 from app.banking.disputes import DisputeEvidence
-from app.banking.evidence import PaymentEvidence
+from app.banking.evidence import PaymentEvidence, Posting
 from app.banking.search import TransactionCandidate
-from app.investigations.contracts import InvestigationInput, InvestigationResult
+from app.investigations.contracts import Instant, InvestigationInput, InvestigationResult
 from app.llm.gemini import Gemini, GeminiError
 from app.rules.reconciliation import ReconciliationResult, matches_receipt, reconcile_payment
 
 M2_SNAPSHOT = datetime(2026, 1, 10, 12, 30, tzinfo=UTC)
 RECURSION_LIMIT = 10
 SEARCH = "search_transactions"
+
+
+@dataclass(frozen=True)
+class EvidenceProvenance:
+    """Internal sources only. Never include these in model-facing facts."""
+    transaction_id: UUID
+    effective_at: Instant
+    receipt_issued_at: Instant
+    postings: tuple[Posting, ...]
+    dispute_ids: tuple[UUID, ...]
 
 
 @dataclass(frozen=True)
@@ -37,6 +48,7 @@ class InvestigationOutcome:
     fallback_reason: str | None
     metrics: Metrics
     explanation: Explanation
+    provenance: EvidenceProvenance | None = None
 
 
 class _State(TypedDict):
@@ -178,9 +190,36 @@ def _investigate(state: _State, runtime: Runtime[_Run]) -> _State:
     return {"fallback": None}
 
 
+def _provenance(run: _Run) -> EvidenceProvenance | None:
+    finding = run.reconciliation
+    if finding is None:
+        return None
+    ref = run.selected_ref
+    assert ref is not None
+    payment = run.tools.payments[ref]
+    entries = {entry.entry_id: entry for entry in payment.ledger_entries}
+    return EvidenceProvenance(
+        payment.transaction.transaction_id, run.case.context.effective_at,
+        run.case.complaint.receipts[0].issued_at,
+        tuple(entries[key] for key in finding.entry_ids),
+        tuple(dispute.dispute_id for dispute in run.tools.disputes[ref]),
+    )
+
+
+def fallback_explanation(fallback: str | None) -> Explanation:
+    detail = {
+        "clarification_required": "Multiple purchases match. Please identify the purchase.",
+        "no_match": "No matching purchase was found in the available records.",
+        "incomplete_discovery": "The search did not establish a unique purchase.",
+        "receipt_scope_required": "One receipt is required for this investigation.",
+    }.get(fallback, "The investigation could not be completed. Review the available evidence.")
+    return Explanation(detail + " The complaint remains unresolved.", "deterministic")
+
+
 def _outcome(
     budget: InvestigationBudget, started: float, fallback: str | None,
     finding: ReconciliationResult | None = None, explanation: Explanation | None = None,
+    provenance: EvidenceProvenance | None = None,
 ) -> InvestigationOutcome:
     result = InvestigationResult(
         status="unresolved",
@@ -188,16 +227,10 @@ def _outcome(
         outstanding_excess=finding.outstanding_excess if finding else None,
     )
     if explanation is None:
-        detail = {
-            "clarification_required": "Multiple purchases match. Please identify the purchase.",
-            "no_match": "No matching purchase was found in the available records.",
-            "incomplete_discovery": "The search did not establish a unique purchase.",
-            "receipt_scope_required": "One receipt is required for this investigation.",
-        }.get(fallback, "The investigation could not be completed. Review the available evidence.")
-        explanation = Explanation(detail + " The complaint remains unresolved.", "deterministic")
+        explanation = fallback_explanation(fallback)
     return InvestigationOutcome(
         result, finding, finding.determination if finding else "fallback", fallback,
-        budget.metrics(monotonic() - started), explanation,
+        budget.metrics(monotonic() - started), explanation, provenance,
     )
 
 
@@ -211,7 +244,9 @@ def _finalize(state: _State, runtime: Runtime[_Run]) -> _State:
             run.case.complaint, run.tools.payments[ref], run.tools.disputes[ref],
             run.reconciliation, run.gemini, run.budget,
         )
-    run.outcome = _outcome(run.budget, run.started, state["fallback"], run.reconciliation, explanation)
+    run.outcome = _outcome(
+        run.budget, run.started, state["fallback"], run.reconciliation, explanation, _provenance(run),
+    )
     return state
 
 
@@ -251,6 +286,8 @@ def run_investigation(case: InvestigationInput, engine: Engine) -> Investigation
         try:
             _graph.invoke({"fallback": None}, {"recursion_limit": RECURSION_LIMIT}, context=run)
         except GraphRecursionError:
-            return _outcome(budget, started, "recursion_limit", run.reconciliation)
+            return _outcome(
+                budget, started, "recursion_limit", run.reconciliation, provenance=_provenance(run),
+            )
         assert run.outcome is not None
         return run.outcome
