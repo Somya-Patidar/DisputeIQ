@@ -1,4 +1,4 @@
-"""Bounded M2 investigation of one server-scoped receipt at the approved snapshot."""
+"""Bounded investigation of receipt-scoped purchases at the approved snapshot."""
 
 import json
 from dataclasses import dataclass
@@ -16,14 +16,16 @@ from sqlalchemy import Connection, Engine
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.agent.budget import BudgetExhausted, InvestigationBudget, Metrics
-from app.agent.finalization import Explanation, explain, minimize
-from app.agent.tools import TOOLS, BankingTools, Discovery
+from app.agent.finalization import Explanation, explain, explain_pair, minimize
+from app.agent.tools import TOOLS, BankingTools, Discovery, receipt_scope
 from app.banking.disputes import DisputeEvidence
 from app.banking.evidence import PaymentEvidence, Posting
 from app.banking.search import TransactionCandidate
-from app.investigations.contracts import Instant, InvestigationInput, InvestigationResult
+from app.investigations.contracts import Instant, InvestigationInput, InvestigationResult, Receipt
 from app.llm.gemini import Gemini, GeminiError
-from app.rules.reconciliation import ReconciliationResult, matches_receipt, reconcile_payment
+from app.rules.reconciliation import (
+    PairedResult, ReconciliationResult, matches_receipt, reconcile_pair, reconcile_payment,
+)
 
 M2_SNAPSHOT = datetime(2026, 1, 10, 12, 30, tzinfo=UTC)
 RECURSION_LIMIT = 10
@@ -41,6 +43,14 @@ class EvidenceProvenance:
 
 
 @dataclass(frozen=True)
+class PairedEvidence:
+    effective_at: Instant
+    receipts: tuple[Receipt, ...]
+    payments: tuple[PaymentEvidence, PaymentEvidence]
+    dispute_ids: tuple[UUID, ...]
+
+
+@dataclass(frozen=True)
 class InvestigationOutcome:
     result: InvestigationResult
     reconciliation: ReconciliationResult | None
@@ -48,7 +58,7 @@ class InvestigationOutcome:
     fallback_reason: str | None
     metrics: Metrics
     explanation: Explanation
-    provenance: EvidenceProvenance | None = None
+    provenance: EvidenceProvenance | PairedEvidence | None = None
 
 
 class _State(TypedDict):
@@ -64,7 +74,7 @@ class _Run:
     budget: InvestigationBudget
     started: float
     pending: interactions.FunctionCallStep | None = None
-    selected_ref: str | None = None
+    selected_refs: tuple[str, ...] = ()
     reconciliation: ReconciliationResult | None = None
     outcome: InvestigationOutcome | None = None
 
@@ -128,7 +138,7 @@ def _consistent(earlier: Discovery, canonical: Discovery) -> bool:
     return not earlier.has_more and earlier.candidates == expected
 
 
-def _discover(run: _Run, db: Connection) -> tuple[str, TransactionCandidate]:
+def _discover(run: _Run, db: Connection) -> tuple[tuple[str, TransactionCandidate], ...]:
     assert run.pending is not None
     _dispatch(run, db, SEARCH, run.pending.arguments)
     first = run.tools.discoveries[-1]
@@ -142,16 +152,29 @@ def _discover(run: _Run, db: Connection) -> tuple[str, TransactionCandidate]:
         raise _Stop("inconsistent_discovery")
     if not canonical.candidates:
         raise _Stop("no_match")
-    if len(canonical.candidates) != 1:
+    candidates = canonical.candidates
+    receipts = run.case.complaint.receipts
+    if len(candidates) == len(receipts) == 1:
+        if not matches_receipt(candidates[0][1], receipts[0]):
+            raise _Stop("receipt_mismatch")
+        return candidates
+    if len(candidates) != 2 or candidates[0][0] == candidates[1][0]:
         raise _Stop("clarification_required")
-    ref, candidate = canonical.candidates[0]
-    if not matches_receipt(candidate, run.case.complaint.receipts[0]):
-        raise _Stop("receipt_mismatch")
-    return ref, candidate
+    # A later retry may follow receipt issuance. Anchor the purchase to a valid
+    # original attempt and require its exact order for any subsequent attempt.
+    for left, right in (candidates, candidates[::-1]):
+        if not matches_receipt(left[1], receipts[0]):
+            continue
+        if len(receipts) == 2 and matches_receipt(right[1], receipts[1]):
+            return left, right
+        if (len(receipts) == 1 and right[1].merchant_order_reference == receipts[0].order_reference
+                and right[1].merchant_name == receipts[0].merchant_name
+                and right[1].amount == receipts[0].amount and right[1].currency == receipts[0].currency):
+            return left, right
+    raise _Stop("clarification_required")
 
 
-def _collect(run: _Run, db: Connection) -> PaymentEvidence:
-    ref, candidate = _discover(run, db)
+def _collect(run: _Run, db: Connection, ref: str, candidate: TransactionCandidate) -> PaymentEvidence:
     args = {"transaction_ref": ref}
     _dispatch(run, db, "get_payment_evidence", args)
     _dispatch(run, db, "get_existing_disputes", args)
@@ -165,7 +188,6 @@ def _collect(run: _Run, db: Connection) -> PaymentEvidence:
             or any(not isinstance(d, DisputeEvidence) or d.transaction_id != candidate.transaction_id
                    for d in disputes)):
         raise _Stop("inconsistent_evidence")
-    run.selected_ref = ref
     return payment
 
 
@@ -175,7 +197,9 @@ def _investigate(state: _State, runtime: Runtime[_Run]) -> _State:
         with run.engine.connect() as db:
             db.execution_options(isolation_level="REPEATABLE READ", postgresql_readonly=True)
             with db.begin():
-                payment = _collect(run, db)
+                candidates = _discover(run, db)
+                payments = tuple(_collect(run, db, *item) for item in candidates)
+                run.selected_refs = tuple(ref for ref, _ in candidates)
     except _Stop as stop:
         return {"fallback": str(stop)}
     except BudgetExhausted:
@@ -184,18 +208,36 @@ def _investigate(state: _State, runtime: Runtime[_Run]) -> _State:
         return {"fallback": "banking_read_failed"}
 
     try:
-        run.reconciliation = reconcile_payment(payment, run.case.complaint.receipts[0])
+        receipts = run.case.complaint.receipts
+        if len(payments) == 1:
+            run.reconciliation = reconcile_payment(payments[0], receipts[0], cutoff=run.case.context.effective_at)
+        else:
+            pair = (payments[0], payments[1])
+            run.reconciliation = reconcile_pair(pair, receipts, run.case.context.effective_at)
     except ValueError:
         return {"fallback": "contradictory_evidence"}
     return {"fallback": None}
 
 
-def _provenance(run: _Run) -> EvidenceProvenance | None:
+def _provenance(run: _Run) -> EvidenceProvenance | PairedEvidence | None:
     finding = run.reconciliation
     if finding is None:
         return None
-    ref = run.selected_ref
-    assert ref is not None
+    if isinstance(finding, PairedResult):
+        first, second = run.selected_refs
+
+        def sources(ref: str) -> PaymentEvidence:
+            payment = run.tools.payments[ref]
+            return payment.model_copy(update={
+                "clearings": tuple(c.model_copy(update={"network_reference": None}) for c in payment.clearings),
+                "refunds": tuple(r.model_copy(update={"refund_reference": None}) for r in payment.refunds),
+            })
+
+        return PairedEvidence(
+            run.case.context.effective_at, run.case.complaint.receipts, (sources(first), sources(second)),
+            tuple(d.dispute_id for ref in run.selected_refs for d in run.tools.disputes[ref]),
+        )
+    ref, = run.selected_refs
     payment = run.tools.payments[ref]
     entries = {entry.entry_id: entry for entry in payment.ledger_entries}
     return EvidenceProvenance(
@@ -219,7 +261,7 @@ def fallback_explanation(fallback: str | None) -> Explanation:
 def _outcome(
     budget: InvestigationBudget, started: float, fallback: str | None,
     finding: ReconciliationResult | None = None, explanation: Explanation | None = None,
-    provenance: EvidenceProvenance | None = None,
+    provenance: EvidenceProvenance | PairedEvidence | None = None,
 ) -> InvestigationOutcome:
     result = InvestigationResult(
         status="unresolved",
@@ -237,9 +279,10 @@ def _outcome(
 def _finalize(state: _State, runtime: Runtime[_Run]) -> _State:
     run = runtime.context
     explanation = None
-    if run.reconciliation is not None:
-        ref = run.selected_ref
-        assert ref is not None
+    if isinstance(run.reconciliation, PairedResult):
+        explanation = explain_pair(run.reconciliation, sum(len(run.tools.disputes[ref]) for ref in run.selected_refs))
+    elif run.reconciliation is not None:
+        ref, = run.selected_refs
         explanation = explain(
             run.case.complaint, run.tools.payments[ref], run.tools.disputes[ref],
             run.reconciliation, run.gemini, run.budget,
@@ -275,7 +318,7 @@ def run_investigation(case: InvestigationInput, engine: Engine) -> Investigation
         case = InvestigationInput.model_validate(case.model_dump(warnings=False))
     except (ValidationError, OverflowError):
         return _outcome(budget, started, "invalid_scope")
-    if len(case.complaint.receipts) != 1:
+    if receipt_scope(case.complaint.receipts) is None:
         return _outcome(budget, started, "receipt_scope_required")
     if case.context.effective_at != M2_SNAPSHOT:
         return _outcome(budget, started, "unsupported_snapshot")

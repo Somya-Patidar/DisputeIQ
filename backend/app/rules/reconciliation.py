@@ -1,6 +1,7 @@
-"""Reconcile one receipt and one scoped payment at the approved snapshot."""
+"""Reconcile scoped postings, payment corrections and authorization holds."""
 
 from collections.abc import Callable
+from datetime import datetime
 from decimal import Decimal
 from typing import Annotated, Literal
 from uuid import UUID
@@ -72,8 +73,10 @@ def _check_debits(
         entries = debits.get(key, [])
         if (clearing.transaction_id != tx.transaction_id or clearing.status != "ACCEPTED"
                 or clearing.amount != tx.amount or clearing.processed_at is None
-                or clearing.processed_at < clearing.received_at or len(entries) != 1
-                or entries[0].amount != clearing.amount or entries[0].posted_at < clearing.processed_at):
+                or clearing.processed_at < clearing.received_at
+                or len(entries) not in ((1, 2) if len(clearings) == 1 else (1,))
+                or any(e.amount != clearing.amount or e.posted_at < clearing.processed_at
+                       for e in entries)):
             issues.add("unverified_clearing")
 
 
@@ -82,12 +85,15 @@ def _check_reversals(
     credits: dict[UUID, list[Posting]], issues: set[str],
 ) -> None:
     by_clearing: dict[UUID, Decimal] = {}
+    latest = max((e.posted_at for rows in debits.values() for e in rows), default=None)
     for key, reversal in reversals.items():
         original = debits.get(reversal.clearing_id, []) if reversal.clearing_id else []
         if (not original or reversal.authorization_id is not None
                 or any(e.posted_at > reversal.initiated_at for e in original)):
             issues.add("unverified_reversal_target")
         entries = credits.get(key, [])
+        if entries and latest is not None and reversal.initiated_at < latest:
+            issues.add("reversal_before_debit")
         posted = sum((e.amount for e in entries), ZERO)
         if reversal.clearing_id is not None and original and entries:
             target = reversal.clearing_id
@@ -131,11 +137,63 @@ def _attributable(
     return target is not None and target.transaction_id == transaction_id
 
 
-def reconcile_payment(payment: PaymentEvidence, receipt: Receipt | None) -> ReconciliationResult:
+def _check_refunds(
+    payment: PaymentEvidence, refunds: dict[UUID, RefundEvidence],
+    entries: dict[UUID, Posting], issues: set[str],
+) -> None:
+    debits = [entry for entry in entries.values() if entry.direction == "DEBIT"]
+    for key, refund in refunds.items():
+        postings = [e for e in entries.values() if e.refund_id == key]
+        if (refund.transaction_id != payment.transaction.transaction_id
+                or refund.status != "POSTED" or refund.failed_at is not None
+                or refund.initiated_at is None or refund.issuer_received_at is None
+                or not payment.transaction.initiated_at <= refund.initiated_at <= refund.issuer_received_at
+                or any(e.posted_at < refund.issuer_received_at for e in postings)
+                or any(e.posted_at > refund.initiated_at for e in debits)
+                or not postings or sum((e.amount for e in postings), ZERO) != refund.amount):
+            issues.add("refund_review")
+            if not postings and refund.status in ("INITIATED", "PROCESSING", "ISSUER_RECEIVED", "FAILED"):
+                issues.add("refund_failed" if refund.status == "FAILED" else "refund_pending")
+
+
+def duplicate_reason(restored: Decimal, refunded: Decimal, excess: Decimal) -> str:
+    if restored and refunded:
+        return "partial_combined_correction" if excess else "duplicate_corrected"
+    if refunded:
+        return "partial_refund" if excess else "duplicate_refunded"
+    if restored:
+        return "partial_reversal" if excess else "duplicate_reversed"
+    return "duplicate_debit"
+
+
+def _check_snapshot(payment: PaymentEvidence, cutoff: datetime) -> None:
+    """All observed events must be visible. Scheduled expiries can be in the future."""
+    times: list[datetime | None] = [payment.transaction.initiated_at]
+    for auth in payment.authorizations:
+        times.extend((auth.requested_at, auth.authorized_at, auth.released_at))
+    for clearing in payment.clearings:
+        times.extend((clearing.received_at, clearing.processed_at))
+    for reversal in payment.reversals:
+        times.extend((reversal.initiated_at, reversal.completed_at, reversal.failed_at))
+    for refund in payment.refunds:
+        times.extend((refund.observed_at, refund.initiated_at, refund.issuer_received_at, refund.failed_at))
+    times.extend(entry.posted_at for entry in payment.ledger_entries)
+    if any(t is not None and t > cutoff for t in times):
+        raise ValueError("Evidence outside the investigation snapshot")
+
+
+def reconcile_payment(payment: PaymentEvidence, receipt: Receipt | None, *,
+                      cutoff: datetime | None = None) -> ReconciliationResult:
+    if cutoff is not None:
+        _check_snapshot(payment, cutoff)
+    return _reconcile(payment, receipt, paired=False)
+
+
+def _reconcile(payment: PaymentEvidence, receipt: Receipt | None, *, paired: bool) -> ReconciliationResult:
     """Totals include only attributable postings. Determination concerns financial evidence only."""
     tx = payment.transaction
     issues: set[str] = set()
-    if receipt is None or not matches_receipt(tx, receipt):
+    if not paired and (receipt is None or not matches_receipt(tx, receipt)):
         issues.add("missing_receipt" if receipt is None else "receipt_mismatch")
         receipt = None
 
@@ -143,8 +201,7 @@ def reconcile_payment(payment: PaymentEvidence, receipt: Receipt | None) -> Reco
     reversals = _unique(payment.reversals, lambda r: r.reversal_id)
     refunds = _unique(payment.refunds, lambda r: r.refund_id)
     entries = _unique(payment.ledger_entries, lambda e: e.entry_id)
-    if refunds:
-        issues.add("refund_review")
+    _check_refunds(payment, refunds, entries, issues)
     if any(r.transaction_id != tx.transaction_id for r in reversals.values()):
         issues.add("unverified_reversal_target")
 
@@ -176,19 +233,19 @@ def reconcile_payment(payment: PaymentEvidence, receipt: Receipt | None) -> Reco
     excess = None
     if net is not None and obligation is not None:
         excess = max(ZERO, net - obligation)
-    if net is not None and net < (obligation or ZERO) and (restored or refunded):
+    debit_count = sum(map(len, debits.values()))
+    if refunds and not paired and (debit_count != 2 or issues or obligation is None
+                                   or net is None or net < obligation):
+        issues.add("refund_review")
+    if not paired and net is not None and net < (obligation or ZERO) and (restored or refunded):
         issues.add("over_credit")
 
     if issues:
         reasons = tuple(sorted(issues))
-    elif len(debits) == 1:
+    elif debit_count == 1:
         reasons = ("single_debit",)
-    elif not restored:
-        reasons = ("duplicate_debit",)
-    elif excess:
-        reasons = ("partial_reversal",)
     else:
-        reasons = ("duplicate_reversed",)
+        reasons = (duplicate_reason(restored, refunded, excess or ZERO),)
 
     return ReconciliationResult(
         determination="indeterminate" if issues else "determined", reasons=reasons,
@@ -199,4 +256,163 @@ def reconcile_payment(payment: PaymentEvidence, receipt: Receipt | None) -> Reco
         authorization_ids=tuple(sorted({a.authorization_id for a in payment.authorizations})),
         clearing_ids=tuple(sorted(clearings)), reversal_ids=tuple(sorted(reversals)),
         refund_ids=tuple(sorted(refunds)),
+    )
+
+
+def outstanding_hold(payment: PaymentEvidence, cutoff: datetime) -> Decimal | None:
+    """A scheduled expiry alone cannot establish release. Captures never post twice here."""
+    tx = payment.transaction
+    auths = _unique(payment.authorizations, lambda a: a.authorization_id)
+    clearings = _unique(payment.clearings, lambda c: c.clearing_id)
+    reversals = _unique(payment.reversals, lambda r: r.reversal_id)
+    if (not auths or tx.processing_status != "APPROVED"
+            or any(c.authorization_id not in auths or c.transaction_id != tx.transaction_id
+                   or c.status not in ("ACCEPTED", "REJECTED", "RECEIVED") for c in clearings.values())
+            or any(r.authorization_id is not None and r.authorization_id not in auths
+                   for r in reversals.values())):
+        return None
+    total = ZERO
+    for key, auth in auths.items():
+        if (auth.transaction_id != tx.transaction_id or auth.authorized_at is None or auth.amount <= ZERO
+                or auth.expires_at is not None and auth.expires_at < auth.authorized_at
+                or not tx.initiated_at <= auth.requested_at <= auth.authorized_at <= cutoff
+                or auth.status not in ("APPROVED", "PARTIALLY_CAPTURED", "CAPTURED", "RELEASED", "EXPIRED")):
+            return None
+        captures = [c for c in clearings.values() if c.authorization_id == key and c.status == "ACCEPTED"]
+        if any(c.amount <= ZERO or c.processed_at is None
+               or not auth.authorized_at <= c.received_at <= c.processed_at <= cutoff
+               for c in captures):
+            return None
+        captured = sum((c.amount for c in captures), ZERO)
+        releases = [r for r in reversals.values() if r.authorization_id == key]
+        if any(r.amount <= ZERO or r.clearing_id is not None or r.transaction_id != tx.transaction_id
+               or r.status != "COMPLETED" or r.failed_at or not r.completed_at
+               or not auth.authorized_at <= r.initiated_at <= r.completed_at <= cutoff
+               or any(e.reversal_id == r.reversal_id for e in payment.ledger_entries)
+               for r in releases):
+            return None
+        remaining = auth.amount - captured - sum((r.amount for r in releases), ZERO)
+        if (remaining < ZERO or auth.status == "CAPTURED" and captured != auth.amount
+                or auth.status == "PARTIALLY_CAPTURED" and not ZERO < captured < auth.amount
+                or auth.status == "APPROVED" and captured):
+            return None
+        closed = auth.released_at
+        if auth.status == "EXPIRED":
+            if not auth.expires_at or auth.expires_at > cutoff:
+                return None
+            closed = min(closed, auth.expires_at) if closed else auth.expires_at
+        if closed:
+            if (not auth.authorized_at <= closed <= cutoff
+                    or any(c.processed_at > closed for c in captures)
+                    or any(r.completed_at > closed for r in releases)):
+                return None
+            continue
+        if auth.status == "RELEASED" and remaining:
+            return None
+        if remaining and auth.expires_at and auth.expires_at <= cutoff:
+            return None
+        total += remaining
+    return total
+
+
+class PairedResult(ReconciliationResult):
+    distinct_debit_count: int
+    related_transaction_id: UUID
+    second_receipt_reference: str | None
+    purchase_obligation: NonnegativeTotal
+    outstanding_hold: NonnegativeTotal | None
+
+
+def reconcile_pair(
+    payments: tuple[PaymentEvidence, PaymentEvidence], receipts: tuple[Receipt, ...], cutoff: datetime,
+) -> PairedResult:
+    """Compare two receipt-scoped attempts. Only one order may share a receipt."""
+    first, second = (p.transaction for p in payments)
+    separate = len(receipts) == 2
+    if (len(receipts) not in (1, 2) or first.transaction_id == second.transaction_id
+            or first.merchant_id != second.merchant_id or first.merchant_name != second.merchant_name
+            or first.amount != second.amount or first.currency != second.currency
+            or not matches_receipt(first, receipts[0])
+            or any(r.issued_at > cutoff for r in receipts)
+            or separate != (first.merchant_order_reference != second.merchant_order_reference)
+            or separate and not matches_receipt(second, receipts[1])):
+        raise ValueError("Unverified purchase association")
+    # Even an excluded row must not shadow a counted entry in citation lookup.
+    first_entries = {entry.entry_id for entry in payments[0].ledger_entries}
+    if any(entry.entry_id in first_entries for entry in payments[1].ledger_entries):
+        raise ValueError("Overlapping ledger evidence")
+
+    issues: set[str] = set()
+    gross = restored = refunded = ZERO
+    hold: Decimal | None = ZERO
+    posted_attempts = 0
+    distinct_debits = 0
+    ids: dict[str, set[UUID]] = {key: set() for key in (
+        "entry_ids", "authorization_ids", "clearing_ids", "reversal_ids", "refund_ids",
+    )}
+    for payment in payments:
+        _check_snapshot(payment, cutoff)
+        result = _reconcile(payment, None, paired=True)
+        distinct_debits += len({e.entry_id for e in payment.ledger_entries
+                                if e.entry_id in result.entry_ids and e.direction == "DEBIT"})
+        for field, seen in ids.items():
+            values = getattr(result, field)
+            if seen.intersection(values):
+                raise ValueError("Overlapping payment evidence")
+            seen.update(values)
+        residual = outstanding_hold(payment, cutoff)
+        if residual is None or hold is None:
+            hold = None
+            issues.add("unverified_hold")
+        else:
+            hold += residual
+        if not payment.clearings and not payment.ledger_entries and not payment.refunds:
+            if (len(payment.authorizations) != 1 or payment.authorizations[0].amount != first.amount
+                    or any(r.authorization_id is None for r in payment.reversals)):
+                hold = None
+                issues.add("unverified_hold")
+            continue
+        if result.determination == "indeterminate":
+            issues.update(result.reasons)
+        if result.gross_posted_debits != first.amount:
+            issues.add("unsupported_payment")
+        else:
+            posted_attempts += 1
+        gross += result.gross_posted_debits
+        restored += result.posted_reversal_credits
+        refunded += result.posted_refund_credits
+
+    obligation = sum((r.amount for r in receipts), ZERO)
+    net = None if "ambiguous_posting" in issues else gross - restored - refunded
+    excess = None if net is None else max(ZERO, net - obligation)
+    if posted_attempts < len(receipts) or ((posted_attempts == 1 or separate) and (restored or refunded)):
+        issues.add("unsupported_payment")
+    if refunded or restored:
+        latest_debit = max((e.posted_at for p in payments for e in p.ledger_entries
+                            if e.direction == "DEBIT"), default=cutoff)
+        if any(r.clearing_id is not None and r.initiated_at < latest_debit
+               for p in payments for r in p.reversals):
+            issues.add("reversal_before_debit")
+        if any(r.initiated_at is None or r.initiated_at < latest_debit
+               for p in payments for r in p.refunds):
+            issues.add("refund_review")
+    if net is not None and net < obligation and (restored or refunded):
+        issues.add("over_credit")
+    if issues:
+        reasons = tuple(sorted(issues))
+    elif separate:
+        reasons = ("independent_purchases",)
+    elif posted_attempts == 1:
+        reasons = ("posted_and_held" if hold else "single_debit",)
+    else:
+        reasons = (duplicate_reason(restored, refunded, excess or ZERO),)
+    return PairedResult(
+        distinct_debit_count=distinct_debits,
+        transaction_id=first.transaction_id, related_transaction_id=second.transaction_id,
+        receipt_reference=receipts[0].order_reference,
+        second_receipt_reference=receipts[1].order_reference if separate else None,
+        determination="indeterminate" if issues else "determined", reasons=reasons,
+        purchase_obligation=obligation, gross_posted_debits=gross,
+        posted_reversal_credits=restored, posted_refund_credits=refunded, net_deduction=net,
+        outstanding_excess=excess, outstanding_hold=hold, **{k: tuple(sorted(v)) for k, v in ids.items()},
     )

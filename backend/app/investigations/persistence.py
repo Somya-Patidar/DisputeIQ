@@ -1,4 +1,4 @@
-"""Version 1 of the internal JSONB outcome. No provider or database access."""
+"""Versioned internal JSONB outcomes. No provider or database access."""
 
 import json
 import re
@@ -12,12 +12,14 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from app.agent.budget import Metrics
 from app.agent.finalization import (
     Assessment, Explanation, Fact, _Balance, _Debits, _Disputes, _Refund, _Reversal,
-    _render, grounded, project_facts,
+    _render, explain_pair, grounded, project_facts,
 )
-from app.agent.graph import M2_SNAPSHOT, EvidenceProvenance, InvestigationOutcome, fallback_explanation
+from app.agent.graph import (
+    M2_SNAPSHOT, EvidenceProvenance, InvestigationOutcome, PairedEvidence, fallback_explanation,
+)
 from app.banking.evidence import Posting
 from app.investigations.contracts import InvestigationResult
-from app.rules.reconciliation import ReconciliationResult
+from app.rules.reconciliation import PairedResult, ReconciliationResult, duplicate_reason, reconcile_pair
 
 
 class _Stored(BaseModel):
@@ -79,7 +81,8 @@ def _validate_sources(sources: EvidenceProvenance, result: ReconciliationResult)
     ):
         raise ValueError("Posting amounts differ from reconciliation")
     if "ambiguous_posting" in result.reasons:
-        if result.net_deduction is not None or result.outstanding_excess is not None:
+        if (result.determination != "indeterminate" or result.net_deduction is not None
+                or result.outstanding_excess is not None):
             raise ValueError("Ambiguous postings require unknown balances")
     else:
         net = totals["debits"] - totals["reversal"] - totals["refund"]
@@ -87,6 +90,24 @@ def _validate_sources(sources: EvidenceProvenance, result: ReconciliationResult)
         if (obligation is None or obligation <= 0 or net != result.net_deduction
                 or max(Decimal(0), net - obligation) != result.outstanding_excess):
             raise ValueError("Balances differ from the counted postings")
+        if result.determination == "determined":
+            debits = [e for e in sources.postings if e.direction == "DEBIT"]
+            if (len(debits) not in (1, 2) or any(e.amount != obligation for e in debits)
+                    or net < obligation):
+                raise ValueError("Invalid determined purchase totals")
+            reason = "single_debit" if len(debits) == 1 else duplicate_reason(
+                totals["reversal"], totals["refund"], net - obligation,
+            )
+            if result.reasons != (reason,):
+                raise ValueError("Determination differs from the counted corrections")
+
+
+def _validate_metrics(m: Metrics) -> None:
+    tokens = (m.input_tokens, m.output_tokens, m.total_tokens)
+    if (min(m.logical_calls, m.api_attempts, m.tool_executions, m.refinements, m.elapsed_seconds) < 0
+            or any(n is not None and n < 0 for n in tokens)
+            or m.usage_complete and (None in tokens or not m.api_attempts)):
+        raise ValueError("Invalid execution metrics")
 
 
 class OutcomeV1(_Stored):
@@ -101,13 +122,10 @@ class OutcomeV1(_Stored):
 
     @model_validator(mode="after")
     def check_outcome(self) -> Self:
-        m = self.metrics
-        tokens = (m.input_tokens, m.output_tokens, m.total_tokens)
-        if (min(m.logical_calls, m.api_attempts, m.tool_executions, m.refinements, m.elapsed_seconds) < 0
-                or any(n is not None and n < 0 for n in tokens)
-                or m.usage_complete and (None in tokens or not m.api_attempts)):
-            raise ValueError("Invalid execution metrics")
+        _validate_metrics(self.metrics)
         r, e, p = self.reconciliation, self.explanation, self.provenance
+        if self.result.status != "unresolved":
+            raise ValueError("An investigation cannot resolve a complaint")
         if not e.facts and e.text != fallback_explanation(self.fallback_reason).text:
             raise ValueError("Invalid deterministic fallback text")
         if r is None:
@@ -145,17 +163,62 @@ class OutcomeV1(_Stored):
         return self
 
 
+class _PairedExplanation(_ExplanationV1):
+    facts: tuple[Fact, _Debits, _Reversal, _Refund, _Balance, _Disputes, Fact] | tuple[()]
+
+
+class OutcomeV2(_Stored):
+    """A bounded pair has its own evidence and independently reproducible financial proof."""
+    version: Literal["v2"]
+    result: InvestigationResult
+    reconciliation: PairedResult
+    termination_reason: Literal["determined", "indeterminate"]
+    fallback_reason: Literal["recursion_limit"] | None
+    metrics: Metrics
+    explanation: _PairedExplanation
+    provenance: PairedEvidence
+
+    @model_validator(mode="after")
+    def check_pair(self) -> Self:
+        _validate_metrics(self.metrics)
+        p, r, e = self.provenance, self.reconciliation, self.explanation
+        if (p.effective_at != M2_SNAPSHOT or len(set(p.dispute_ids)) != len(p.dispute_ids)
+                or any(c.network_reference is not None for tx in p.payments for c in tx.clearings)
+                or any(f.refund_reference is not None for tx in p.payments for f in tx.refunds)
+                or reconcile_pair(p.payments, p.receipts, p.effective_at) != r
+                or self.termination_reason != r.determination
+                or self.result != InvestigationResult(status="unresolved", net_deduction=r.net_deduction,
+                                                      outstanding_excess=r.outstanding_excess)):
+            raise ValueError("Inconsistent paired evidence")
+        if self.fallback_reason:
+            expected = fallback_explanation(self.fallback_reason)
+        else:
+            scope = e.facts[0].ref.rsplit("_", 1)[-1] if e.facts else ""
+            if not re.fullmatch("[0-9a-f]{12}", scope):
+                raise ValueError("Invalid paired citation scope")
+            expected = explain_pair(r, len(p.dispute_ids), scope)
+        if Explanation(e.text, e.source, e.facts, e.assessment, e.failure) != expected:
+            raise ValueError("Invalid paired explanation")
+        return self
+
+
 def serialize_outcome(outcome: InvestigationOutcome) -> dict[str, object]:
     """Return a JSON-compatible object suitable for Investigation.outcome."""
-    stored = OutcomeV1.model_validate({"version": "v1", **asdict(outcome)})
+    if isinstance(outcome.provenance, PairedEvidence):
+        stored = OutcomeV2.model_validate({"version": "v2", **asdict(outcome)})
+    else:
+        stored = OutcomeV1.model_validate({"version": "v1", **asdict(outcome)})
     return stored.model_dump(mode="json")
 
 
 def deserialize_outcome(data: dict[str, object]) -> InvestigationOutcome:
     """Use strict JSON validation so UUIDs, aware instants and tuples regain their types."""
-    stored = OutcomeV1.model_validate_json(json.dumps(data, allow_nan=False), strict=True)
+    if not isinstance(data, dict):
+        raise ValueError("Expected an outcome object")
+    contract = OutcomeV2 if data.get("version") == "v2" else OutcomeV1
+    stored = contract.model_validate_json(json.dumps(data, allow_nan=False), strict=True)
     if stored.model_dump(mode="json") != data:
-        raise ValueError("Expected a complete canonical v1 outcome")
+        raise ValueError("Expected a complete canonical outcome")
     e = stored.explanation
     return InvestigationOutcome(
         stored.result, stored.reconciliation, stored.termination_reason, stored.fallback_reason,
@@ -169,6 +232,11 @@ class CitationSources:
     receipt_reference: str | None
     posting_ids: tuple[UUID, ...]
     dispute_ids: tuple[UUID, ...]
+    related_transaction_id: UUID | None = None
+    second_receipt_reference: str | None = None
+    authorization_ids: tuple[UUID, ...] = ()
+    release_ids: tuple[UUID, ...] = ()
+    clearing_ids: tuple[UUID, ...] = ()
 
 
 def resolve_citation(outcome: InvestigationOutcome, ref: str) -> CitationSources:
@@ -177,6 +245,19 @@ def resolve_citation(outcome: InvestigationOutcome, ref: str) -> CitationSources
     p, r = outcome.provenance, outcome.reconciliation
     if fact is None or p is None or r is None:
         raise ValueError("Unknown evidence reference")
+    if isinstance(p, PairedEvidence) and isinstance(r, PairedResult):
+        receipt = fact.kind in ("receipt", "balance")
+        entries = {e.entry_id: e for payment in p.payments for e in payment.ledger_entries}
+        return CitationSources(
+            r.transaction_id, r.receipt_reference if receipt else None,
+            tuple(key for key in r.entry_ids if fact.kind in ("balance", _kind(entries[key]))),
+            p.dispute_ids if fact.kind == "dispute" else (), r.related_transaction_id,
+            r.second_receipt_reference if receipt else None,
+            r.authorization_ids if fact.kind == "hold" else (),
+            tuple(rev.reversal_id for payment in p.payments for rev in payment.reversals
+                  if fact.kind == "hold" and rev.authorization_id is not None),
+            r.clearing_ids if fact.kind == "hold" else (),
+        )
     return CitationSources(
         p.transaction_id, r.receipt_reference if fact.kind in ("receipt", "balance") else None,
         tuple(e.entry_id for e in p.postings if fact.kind in ("balance", _kind(e))),

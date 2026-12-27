@@ -41,7 +41,7 @@ def _records(ambiguous: bool) -> tuple[BankingRecords, BankingRecords]:
         category="DUPLICATE", disputed_amount=PRICE, status="OPEN", opened_at=CUTOFF,
     ))
     if ambiguous:
-        second = _attempt(rng, owner, PRICE, "order", START, captured=True)
+        second = _attempt(rng, owner, PRICE, "different-order", START, captured=True)
         _post(rng, owner, second, START + timedelta(minutes=1))
     return owner, other
 

@@ -12,7 +12,7 @@ from app.banking.evidence import (
     RefundEvidence, ReversalEvidence,
 )
 from app.investigations.contracts import Receipt
-from app.rules.reconciliation import ReconciliationResult, reconcile_payment
+from app.rules.reconciliation import ReconciliationResult, outstanding_hold, reconcile_payment
 
 
 def uid(n: int) -> UUID:
@@ -260,7 +260,7 @@ def test_refund_alone_cannot_prove_duplicate_reversal() -> None:
         "refunds": (REFUND,), "ledger_entries": (DEBIT, EXTRA, REFUND_CREDIT),
     })
     result = reconcile_payment(payment, RECEIPT)
-    assert result.determination == "indeterminate" and result.reasons == ("refund_review",)
+    assert result.determination == "determined" and result.reasons == ("duplicate_refunded",)
     assert result.net_deduction == result.posted_refund_credits == Decimal("100.13")
     assert result.posted_reversal_credits == result.outstanding_excess == ZERO
 
@@ -270,7 +270,8 @@ def test_two_postings_on_one_clearing_preserve_money_without_assuming_two_captur
         "ledger_entries": (DEBIT, DEBIT.model_copy(update={"entry_id": uid(19)})),
     })
     result = reconcile_payment(payment, RECEIPT)
-    assert result.determination == "indeterminate" and "unverified_clearing" in result.reasons
+    assert result.determination == "determined" and result.reasons == ("duplicate_debit",)
+    assert result.clearing_ids == (uid(4),) and result.entry_ids == (uid(10), uid(19))
     assert result.gross_posted_debits == Decimal("200.26")
     assert result.outstanding_excess == Decimal("100.13")
 
@@ -374,3 +375,122 @@ def test_cumulative_reversals(second: str, target: int, total: str, net: str,
         assert unknown.reasons == ("clearing_over_credit", "missing_receipt")
         assert unknown.net_deduction == Decimal("80.00")
         assert unknown.outstanding_excess is None
+
+
+@pytest.mark.parametrize("status,expires,released,expected", [
+    ("APPROVED", None, None, "100.13"), ("PENDING", None, None, None),
+    ("APPROVED", 15, None, None), ("APPROVED", 16, None, "100.13"),
+    ("RELEASED", None, 10, "0.00"), ("EXPIRED", 15, None, "0.00"),
+    ("EXPIRED", 16, None, None), ("CAPTURED", None, None, None),
+])
+def test_residual_hold(status, expires, released, expected):
+    auth = AUTH.model_copy(update={"status": status, "expires_at": at(expires) if expires else None,
+                                   "released_at": at(released) if released else None})
+    payment = SINGLE.model_copy(update={"authorizations": (auth,), "ledger_entries": (), "clearings": ()})
+    assert outstanding_hold(payment, at(15)) == (Decimal(expected) if expected else None)
+
+
+def test_partial_capture_and_authorization_releases():
+    clearing = FIRST.model_copy(update={"amount": Decimal("40.00")})
+    auth = AUTH.model_copy(update={"status": "PARTIALLY_CAPTURED"})
+    release = REVERSAL.model_copy(update={"authorization_id": uid(3), "clearing_id": None,
+                                           "amount": Decimal("10.13")})
+    payment = SINGLE.model_copy(update={"authorizations": (auth,), "clearings": (clearing, clearing),
+                                        "ledger_entries": (), "reversals": (release, release)})
+    assert outstanding_hold(payment, at(15)) == Decimal("50.00")
+    closed = auth.model_copy(update={"released_at": at(11), "status": "RELEASED"})
+    assert outstanding_hold(payment.model_copy(update={"authorizations": (closed,)}), at(15)) == ZERO
+    assert outstanding_hold(payment.model_copy(update={"ledger_entries": (CREDIT,)}), at(15)) is None
+    assert outstanding_hold(SINGLE, at(15)) == ZERO
+    assert outstanding_hold(DOUBLE, at(15)) is None
+
+
+def test_split_captures_are_not_duplicate_deductions():
+    amounts = (Decimal("40.00"), Decimal("60.13"))
+    split = DOUBLE.model_copy(update={
+        "clearings": tuple(c.model_copy(update={"amount": v}) for c, v in zip((FIRST, SECOND), amounts)),
+        "ledger_entries": tuple(e.model_copy(update={"amount": v}) for e, v in zip((DEBIT, EXTRA), amounts)),
+    })
+    assert outstanding_hold(split, at(15)) == ZERO
+    result = reconcile_payment(split, RECEIPT)
+    assert result.determination == "indeterminate" and result.gross_posted_debits == PRICE
+    assert result.outstanding_excess == ZERO
+
+
+@pytest.mark.parametrize("refund,reversed_amount,reason,net,excess", [
+    ("40.00", None, "partial_refund", "160.26", "60.13"),
+    ("40.00", "30.00", "partial_combined_correction", "130.26", "30.13"),
+    ("40.00", "60.13", "duplicate_corrected", "100.13", "0.00"),
+])
+def test_combined_corrections(refund, reversed_amount, reason, net, excess):
+    event = REFUND.model_copy(update={"amount": Decimal(refund)})
+    credit = REFUND_CREDIT.model_copy(update={"amount": Decimal(refund)})
+    entries = (DEBIT, EXTRA, credit, credit)
+    reversals = ()
+    if reversed_amount:
+        reversals = (REVERSAL.model_copy(update={"amount": Decimal(reversed_amount)}),)
+        restoration = CREDIT.model_copy(update={"amount": Decimal(reversed_amount)})
+        entries += (restoration, restoration)
+    result = reconcile_payment(DOUBLE.model_copy(update={
+        "refunds": (event, event), "reversals": reversals, "ledger_entries": entries,
+    }), RECEIPT)
+    assert result.determination == "determined" and result.reasons == (reason,)
+    assert result.net_deduction == Decimal(net) and result.outstanding_excess == Decimal(excess)
+
+
+@pytest.mark.parametrize("changes", [
+    {"status": "FAILED", "failed_at": at(12)}, {"status": "PROCESSING"},
+    {"initiated_at": None}, {"issuer_received_at": at(14)}, {"amount": Decimal("89.99")},
+])
+def test_unverified_refund_credit_stays_provisional(changes):
+    data = DOUBLE.model_copy(update={"refunds": (REFUND.model_copy(update=changes),),
+                                    "ledger_entries": (DEBIT, EXTRA, REFUND_CREDIT)})
+    result = reconcile_payment(data, RECEIPT)
+    assert result.determination == "indeterminate" and "refund_review" in result.reasons
+    assert result.posted_refund_credits == PRICE and result.outstanding_excess == ZERO
+
+
+@pytest.mark.parametrize("status,reason", [("PROCESSING", "refund_pending"), ("FAILED", "refund_failed")])
+def test_unposted_refund_does_not_reduce_excess(status, reason):
+    refund = REFUND.model_copy(update={"status": status, "issuer_received_at": None,
+                                       "failed_at": at(12) if status == "FAILED" else None})
+    result = reconcile_payment(DOUBLE.model_copy(update={"refunds": (refund,)}), RECEIPT)
+    assert result.determination == "indeterminate" and reason in result.reasons
+    assert result.posted_refund_credits == ZERO
+    assert result.net_deduction == Decimal("200.26") and result.outstanding_excess == PRICE
+
+
+def test_refund_before_duplicate_cannot_verify_correction():
+    refund = REFUND.model_copy(update={"initiated_at": at(7)})
+    result = reconcile_payment(DOUBLE.model_copy(update={
+        "refunds": (refund,), "ledger_entries": (DEBIT, EXTRA, REFUND_CREDIT),
+    }), RECEIPT)
+    assert result.determination == "indeterminate" and "refund_review" in result.reasons
+    assert result.net_deduction == PRICE
+
+
+def test_reversal_before_second_posting_is_not_a_verified_duplicate_correction():
+    # First debit was already restored when the next one posted.
+    prior = REVERSAL.model_copy(update={"clearing_id": FIRST.clearing_id})
+    later = EXTRA.model_copy(update={"posted_at": at(12)})
+    payment = DOUBLE.model_copy(update={"reversals": (prior,), "ledger_entries": (DEBIT, CREDIT, later)})
+    result = reconcile_payment(payment, RECEIPT)
+    assert result.determination == "indeterminate"
+    assert result.net_deduction == PRICE and result.posted_reversal_credits == PRICE
+
+
+@pytest.mark.parametrize("amount", ["-0.01", "0.00", "100.14"])
+def test_invalid_authorization_release_cannot_prove_a_hold(amount: str):
+    auth = AUTH.model_copy(update={"status": "APPROVED"})
+    release = REVERSAL.model_copy(update={"authorization_id": uid(3), "clearing_id": None,
+                                           "amount": Decimal(amount)})
+    payment = SINGLE.model_copy(update={"authorizations": (auth,), "clearings": (),
+                                        "reversals": (release,), "ledger_entries": ()})
+    assert outstanding_hold(payment, at(15)) is None
+
+
+def test_expired_before_partial_capture_is_not_verified_zero():
+    auth = AUTH.model_copy(update={"status": "EXPIRED", "expires_at": at(2)})
+    partial = FIRST.model_copy(update={"amount": Decimal("10.00")})
+    payment = SINGLE.model_copy(update={"authorizations": (auth,), "clearings": (partial,)})
+    assert outstanding_hold(payment, at(15)) is None

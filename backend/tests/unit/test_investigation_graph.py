@@ -765,6 +765,7 @@ def test_stop_after_reconciliation(script: Script, monkeypatch: pytest.MonkeyPat
 @pytest.mark.parametrize("path,value", [
     (("version",), "v2"), (("raw_response",), "secret"), (("metrics", "total_tokens"), -1),
     (("metrics", "extra"), "secret"), (("metrics", "input_tokens"), None),
+    (("result", "status"), "resolved"), (("reconciliation", "reasons"), ["duplicate_reversed"]),
     (("termination_reason",), "fallback"), (("result", "net_deduction"), "0.00"),
     (("fallback_reason",), "no_match"), (("explanation", "text"), "Altered"),
     (("reconciliation", "purchase_obligation"), "1.00"),
@@ -790,3 +791,182 @@ def test_reject_corrupt_jsonb(script: Script, path: tuple, value: object, monkey
     node[path[-1]] = value
     with pytest.raises(ValueError):
         deserialize_outcome(stored)
+
+
+def attempt(tx, offset, status="CAPTURED"):
+    sample = payment(tx)
+    auth = sample.authorizations[0].model_copy(update={
+        "authorization_id": UUID(int=offset), "status": status, "requested_at": tx.initiated_at,
+        "authorized_at": tx.initiated_at,
+    })
+    clearing = sample.clearings[0].model_copy(update={
+        "authorization_id": auth.authorization_id, "clearing_id": UUID(int=offset+1),
+        "received_at": NOW, "processed_at": NOW,
+    })
+    debit = sample.ledger_entries[0].model_copy(update={
+        "clearing_id": clearing.clearing_id, "entry_id": UUID(int=offset+2), "posted_at": NOW,
+    })
+    return sample.model_copy(update={
+        "authorizations": (auth,), "clearings": (clearing,) if status == "CAPTURED" else (),
+        "ledger_entries": (debit,) if status == "CAPTURED" else (),
+    })
+
+
+@pytest.mark.parametrize("status,reason,net,excess,hold", [
+    ("CAPTURED", "duplicate_debit", "39.10", "19.55", "0.00"),
+    ("APPROVED", "posted_and_held", "19.55", "0.00", "19.55"),
+    ("PENDING", "unverified_hold", "19.55", "0.00", None),
+])
+def test_same_order_attempts(script, status, reason, net, excess, hold):
+    retry = OTHER.model_copy(update={"merchant_order_reference": "order"})
+    script.search.return_value = page(TX, retry)
+    script.payment.side_effect = [attempt(TX, 20), attempt(retry, 30, status)]
+    out = round_trip(run_investigation(CASE, script.engine))
+    assert out.reconciliation.reasons == (reason,)
+    assert out.termination_reason == ("determined" if hold else "indeterminate")
+    assert out.result.net_deduction == Decimal(net) and out.result.outstanding_excess == Decimal(excess)
+    assert out.reconciliation.outstanding_hold == (Decimal(hold) if hold else None)
+    assert out.metrics.logical_calls == 1 and out.metrics.tool_executions == 5
+    sources = resolve_citation(out, out.explanation.facts[6].ref)
+    assert sources.authorization_ids == (UUID(int=20), UUID(int=30))
+    assert sources.related_transaction_id == OTHER.transaction_id and not sources.posting_ids
+    stored = serialize_outcome(out)
+    assert stored["version"] == "v2"
+    stored["provenance"]["payments"][1]["transaction"]["merchant_id"] = str(UUID(int=909))
+    with pytest.raises(ValueError):
+        deserialize_outcome(stored)
+
+
+def test_two_independent_orders(script):
+    receipts = (RECEIPT, RECEIPT.model_copy(update={"order_reference": "other"}))
+    case = CASE.model_copy(update={"complaint": Complaint(text="Two charges", receipts=receipts)})
+    script.search.return_value = page(OTHER, TX)
+    script.payment.side_effect = [attempt(TX, 20), attempt(OTHER, 30)]
+    out = round_trip(run_investigation(case, script.engine))
+    assert out.reconciliation.reasons == ("independent_purchases",)
+    assert out.reconciliation.purchase_obligation == out.result.net_deduction == Decimal("39.10")
+    assert out.result.outstanding_excess == Decimal("0.00")
+    assert "Each purchase has its own posted debit" in out.explanation.text
+    sources = resolve_citation(out, out.explanation.facts[4].ref)
+    assert sources.posting_ids == (UUID(int=22), UUID(int=32))
+    assert sources.second_receipt_reference == "other"
+    assert out.metrics.logical_calls == 1 and out.explanation.assessment is None
+
+
+def test_second_order_needs_own_matching_receipt(script):
+    receipts = (RECEIPT, RECEIPT.model_copy(update={"order_reference": "unrelated"}))
+    case = CASE.model_copy(update={"complaint": Complaint(text="Two charges", receipts=receipts)})
+    script.search.return_value = page(TX, OTHER)
+    out = run_investigation(case, script.engine)
+    assert out.fallback_reason == "clarification_required"
+    script.payment.assert_not_called()
+
+
+def test_identity_overlap_cannot_prove_duplicate(script):
+    retry = OTHER.model_copy(update={"merchant_order_reference": "order"})
+    script.search.return_value = page(TX, retry)
+    script.payment.side_effect = [attempt(TX, 20), attempt(retry, 20)]
+    out = run_investigation(CASE, script.engine)
+    assert out.fallback_reason == "contradictory_evidence" and out.result.net_deduction is None
+
+
+def test_legacy_m2_fallback_document():
+    # Literal pre-M3 v1 JSON shape. Never produce the expected document with the current serializer.
+    stored = {
+        "version": "v1", "termination_reason": "fallback", "fallback_reason": "no_match",
+        "result": {"status": "unresolved", "net_deduction": None, "outstanding_excess": None},
+        "reconciliation": None, "provenance": None,
+        "metrics": {"logical_calls": 1, "api_attempts": 1, "tool_executions": 1, "refinements": 0,
+                    "input_tokens": None, "output_tokens": None, "total_tokens": None,
+                    "usage_complete": False, "elapsed_seconds": 1.25},
+        "explanation": {
+            "text": "No matching purchase was found in the available records. The complaint remains unresolved.",
+            "source": "deterministic", "facts": [], "assessment": None, "failure": None,
+        },
+    }
+    assert serialize_outcome(deserialize_outcome(stored)) == stored
+
+
+def test_shared_order_different_merchant_identity(script):
+    retry = OTHER.model_copy(update={"merchant_order_reference": "order"})
+    script.search.return_value = page(TX, retry)
+    second = attempt(retry, 30)
+    other = second.transaction.model_copy(update={"merchant_id": UUID(int=999)})
+    script.payment.side_effect = [attempt(TX, 20), second.model_copy(update={"transaction": other})]
+    out = run_investigation(CASE, script.engine)
+    assert out.fallback_reason == "contradictory_evidence" and out.result.net_deduction is None
+    for request in script.payment.call_args_list:
+        assert request.args[1] == CASE.context
+
+
+def test_receipt_pair_cannot_broaden_search(script):
+    other = RECEIPT.model_copy(update={"order_reference": "other", "amount": Decimal("20.00")})
+    case = CASE.model_copy(update={"complaint": Complaint(text="Two charges", receipts=(RECEIPT, other))})
+    out = run_investigation(case, script.engine)
+    assert out.fallback_reason == "receipt_scope_required"
+    script.search.assert_not_called()
+    script.client.interactions.create.assert_not_called()
+
+
+def test_extra_debit_on_shared_order_is_not_a_supported_pair(script):
+    retry = OTHER.model_copy(update={"merchant_order_reference": "order"})
+    script.search.return_value = page(TX, retry)
+    script.payment.side_effect = [payment(TX), attempt(retry, 30)]
+    out = round_trip(run_investigation(CASE, script.engine))
+    assert out.termination_reason == "indeterminate" and out.explanation.assessment is None
+    assert out.reconciliation.distinct_debit_count == 3
+    assert out.reconciliation.outstanding_hold is None
+
+
+def test_second_attempt_scope_is_rechecked(script):
+    retry = OTHER.model_copy(update={"merchant_order_reference": "order"})
+    script.search.return_value = page(TX, retry)
+    script.payment.side_effect = [attempt(TX, 20), attempt(TX, 30)]
+    out = run_investigation(CASE, script.engine)
+    assert out.fallback_reason == "inconsistent_evidence"
+    assert out.reconciliation is out.provenance is None
+
+
+@pytest.mark.parametrize("field,value", [
+    ("network_reference", "private"), ("amount", "-1.00"), ("received_at", "2026-01-11T00:00:00Z"),
+])
+def test_pair_rejects_invalid_clearing_provenance(script, field, value):
+    retry = OTHER.model_copy(update={"merchant_order_reference": "order"})
+    script.search.return_value = page(TX, retry)
+    script.payment.side_effect = [attempt(TX, 20), attempt(retry, 30)]
+    stored = serialize_outcome(run_investigation(CASE, script.engine))
+    stored["provenance"]["payments"][1]["clearings"][0][field] = value
+    with pytest.raises(ValueError):
+        deserialize_outcome(stored)
+
+
+def test_pair_rejects_future_refund_observation(script):
+    retry = OTHER.model_copy(update={"merchant_order_reference": "order"})
+    script.search.return_value = page(TX, retry)
+    second = attempt(retry, 30)
+    refund = RefundEvidence(refund_id=UUID(int=40), transaction_id=retry.transaction_id,
+                            refund_reference=None, amount="19.55", currency="INR", status="POSTED",
+                            observed_at=NOW, initiated_at=NOW, issuer_received_at=NOW, failed_at=None)
+    credit = Posting(entry_id=UUID(int=41), transaction_id=None, clearing_id=None, reversal_id=None,
+                     refund_id=refund.refund_id, direction="CREDIT", amount="19.55", posted_at=NOW)
+    script.payment.side_effect = [attempt(TX, 20), second.model_copy(update={
+        "refunds": (refund,), "ledger_entries": (*second.ledger_entries, credit),
+    })]
+    out = round_trip(run_investigation(CASE, script.engine))
+    assert out.reconciliation.reasons == ("duplicate_refunded",)
+    stored = serialize_outcome(out)
+    stored["provenance"]["payments"][1]["refunds"][0]["observed_at"] = "2026-01-11T00:00:00Z"
+    with pytest.raises(ValueError):
+        deserialize_outcome(stored)
+
+
+def test_uncounted_row_cannot_shadow_another_attempts_posting(script):
+    retry = OTHER.model_copy(update={"merchant_order_reference": "order"})
+    script.search.return_value = page(TX, retry)
+    first, second = attempt(TX, 20), attempt(retry, 30)
+    shadow = first.ledger_entries[0].model_copy(update={"clearing_id": None, "refund_id": UUID(int=50)})
+    script.payment.side_effect = [first, second.model_copy(update={
+        "ledger_entries": (*second.ledger_entries, shadow),
+    })]
+    out = run_investigation(CASE, script.engine)
+    assert out.fallback_reason == "contradictory_evidence" and out.provenance is None

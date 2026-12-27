@@ -8,12 +8,13 @@ from sqlalchemy import Engine, RowMapping, func, select
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.agent.finalization import Assessment, Reference
-from app.agent.graph import M2_SNAPSHOT, run_investigation
+from app.agent.graph import M2_SNAPSHOT, EvidenceProvenance, PairedEvidence, run_investigation
 from app.db.models import Customer, Investigation
 from app.investigations.contracts import (
-    EMPLOYEE_ID, Complaint, Instant, InvestigationContext, InvestigationInput, InvestigationResult,
+    EMPLOYEE_ID, AggregateMoney, Complaint, Instant, InvestigationContext, InvestigationInput, InvestigationResult,
 )
 from app.investigations.persistence import deserialize_outcome, serialize_outcome
+from app.rules.reconciliation import PairedResult
 
 TABLE = Investigation.__table__
 FailureCode = Literal["execution_failed", "invalid_outcome"]
@@ -52,6 +53,7 @@ class InvestigationView(BaseModel):
     completed_at: Instant | None
     failure_code: FailureCode | None
     result: InvestigationResult | None = None
+    outstanding_hold: AggregateMoney | None = None
     termination_reason: Literal["determined", "indeterminate", "fallback"] | None = None
     explanation: str | None = None
     explanation_source: Literal["assessment", "fallback", "deterministic"] | None = None
@@ -81,9 +83,19 @@ def _view(row: RowMapping) -> InvestigationView:
             or row["outstanding_excess"] != out.result.outstanding_excess
             or row["effective_at"] != M2_SNAPSHOT):
         raise ValueError("Inconsistent stored investigation")
+    receipts = Complaint.model_validate(row["complaint"]).receipts
+    if isinstance(out.provenance, PairedEvidence) and receipts != out.provenance.receipts:
+        raise ValueError("Inconsistent paired receipts")
+    if isinstance(out.provenance, EvidenceProvenance):
+        r = out.reconciliation
+        if (len(receipts) != 1 or r is None or receipts[0].order_reference != r.receipt_reference
+                or receipts[0].amount != r.purchase_obligation
+                or receipts[0].issued_at != out.provenance.receipt_issued_at):
+            raise ValueError("Inconsistent receipt")
     explanation = out.explanation
     return InvestigationView(
         **fields, result=out.result, termination_reason=out.termination_reason,
+        outstanding_hold=out.reconciliation.outstanding_hold if isinstance(out.reconciliation, PairedResult) else None,
         explanation=explanation.text, explanation_source=explanation.source,
         citations=tuple(Citation(ref=f.ref, kind=f.kind, basis=f.basis, text=f.text)
                         for f in explanation.facts),
