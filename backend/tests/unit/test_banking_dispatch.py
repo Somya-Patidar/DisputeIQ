@@ -230,3 +230,27 @@ def test_failed_refresh_invalidates_only_affected_entry(
         assert tools.dispatch(db, name, REF) == {"error": code}
     assert tools.payments.keys() == ({"txn_2"} if name == PAYMENT else {"txn_1", "txn_2"})
     assert tools.disputes.keys() == ({"txn_2"} if name == DISPUTES else {"txn_1", "txn_2"})
+
+
+def test_graph_equivalent_operations() -> None:
+    from app.agent.budget import InvestigationBudget
+
+    budget = InvestigationBudget()
+    tools = BankingTools(CASE, budget=budget)
+    db = Mock(spec=Connection)
+    args = {"amount": "12.3", "start_at": "2026-01-09T00:00:00Z"}
+    equivalent = {"merchant_name": " CAFE ", "start_at": "2026-01-09T05:30:00+05:30",
+                  "end_at": "2026-01-11T00:00:00Z"}
+    with patch("app.agent.tools.search_transactions") as search:
+        search.return_value = TransactionSearchResult(candidates=(FIRST,), has_more=False)
+        assert tools.prepare_search(args) == tools.prepare_search(equivalent)
+        assert "error" not in tools.dispatch(db, SEARCH, args)
+        assert tools.dispatch(db, SEARCH, equivalent) == {"error": "repeated_search"}
+        assert tools.dispatch(db, SEARCH, {**args, "amount": "12.30"}) == {"error": "repeated_search"}
+        assert tools.discoveries[0].candidates == (("txn_1", FIRST),)
+        search.assert_called_once()
+    with patch("app.agent.tools.get_existing_disputes", return_value=()) as lookup:
+        assert tools.dispatch(db, DISPUTES, REF) == {"disputes": []}
+        assert tools.dispatch(db, DISPUTES, REF) == {"error": "repeated_lookup"}
+        lookup.assert_called_once()
+    assert budget.tool_executions == 2

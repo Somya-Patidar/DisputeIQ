@@ -10,6 +10,7 @@ from google.genai import interactions, types
 from google.genai import _interactions as sdk_errors
 from pydantic import BaseModel, ValidationError
 
+from app.agent.budget import MAX_RETRIES, TIMEOUT_SECONDS, InvestigationBudget
 from app.config import LLMSettings
 
 
@@ -53,7 +54,9 @@ class Gemini:
     def __init__(
         self, settings: LLMSettings | None = None,
         *, tools: list[interactions.FunctionParam] | None = None,
+        budget: InvestigationBudget | None = None,
     ) -> None:
+        self._budget = budget
         self._settings = settings
         self._client: genai.Client | None = None
         self._tools = tools or []
@@ -86,6 +89,7 @@ class Gemini:
                 vertexai=False,
                 http_options=types.HttpOptions(
                     timeout=settings.llm_timeout_seconds * 1000,
+                    client_args={"follow_redirects": False} if self._budget else None,
                     retry_options=types.HttpRetryOptions(attempts=1),
                 ),
             )
@@ -97,6 +101,11 @@ class Gemini:
             if self._settings is None:
                 self._settings = LLMSettings()
             settings = self._settings
+            if self._budget is not None:
+                settings = settings.model_copy(update={
+                    "llm_timeout_seconds": TIMEOUT_SECONDS,
+                    "llm_max_retries": min(MAX_RETRIES, settings.llm_max_retries),
+                })
             client = self._connect(settings)
         except (ValueError, TypeError, OSError):
             raise GeminiError("invalid Gemini configuration") from None
@@ -105,6 +114,8 @@ class Gemini:
         # Use one budget for both kinds of failure, including mixed failures.
         for attempt in range(settings.llm_max_retries + 1):
             try:
+                if self._budget is not None:
+                    self._budget.attempt()
                 response = client.interactions.create(
                     model=settings.gemini_model, store=False,
                     automatic_continuation=False, **options,
@@ -114,6 +125,8 @@ class Gemini:
                 delay = _retry_delay(error, attempt, settings.llm_timeout_seconds)
                 if delay is None or attempt == settings.llm_max_retries:
                     raise GeminiError(_failure(error)) from None
+                if self._budget is not None:
+                    self._budget.check_attempt()
                 sleep(delay)
             except (ValueError, TypeError, OSError):
                 raise GeminiError("invalid request or response") from None

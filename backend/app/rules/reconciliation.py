@@ -8,9 +8,10 @@ from uuid import UUID
 from pydantic import BaseModel, Field
 
 from app.banking.evidence import (
-    ClearingEvidence, PaymentEvidence, PaymentTransaction, Posting, RefundEvidence,
+    ClearingEvidence, PaymentEvidence, Posting, RefundEvidence,
     ReversalEvidence,
 )
+from app.banking.search import TransactionCandidate
 from app.investigations.contracts import AggregateMoney, Money, Receipt
 
 ZERO = Decimal("0.00")
@@ -43,7 +44,7 @@ def _unique[T](rows: tuple[T, ...], key: Callable[[T], UUID]) -> dict[UUID, T]:
     return index
 
 
-def _matches(tx: PaymentTransaction, receipt: Receipt) -> bool:
+def matches_receipt(tx: TransactionCandidate, receipt: Receipt) -> bool:
     return (
         receipt.merchant_name == tx.merchant_name
         and receipt.order_reference == tx.merchant_order_reference
@@ -134,7 +135,7 @@ def reconcile_payment(payment: PaymentEvidence, receipt: Receipt | None) -> Reco
     """Totals include only attributable postings. Determination concerns financial evidence only."""
     tx = payment.transaction
     issues: set[str] = set()
-    if receipt is None or not _matches(tx, receipt):
+    if receipt is None or not matches_receipt(tx, receipt):
         issues.add("missing_receipt" if receipt is None else "receipt_mismatch")
         receipt = None
 

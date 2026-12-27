@@ -73,5 +73,5 @@ class InvestigationInput(_Contract):
 
 class InvestigationResult(_Contract):
     status: Literal["unresolved", "resolved"]
-    net_deduction: Money | None = None
-    outstanding_excess: Money | None = Field(default=None, ge=0)
+    net_deduction: AggregateMoney | None = None
+    outstanding_excess: AggregateMoney | None = Field(default=None, ge=0)

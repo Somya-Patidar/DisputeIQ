@@ -9,6 +9,7 @@ import pytest
 from google import genai
 from google.genai import interactions, types
 
+from app.agent.budget import BudgetExhausted, InvestigationBudget
 from app.banking.search import TransactionSearch
 from app.config import LLMSettings
 from app.llm.gemini import Gemini, GeminiError
@@ -38,7 +39,7 @@ def transport(monkeypatch: pytest.MonkeyPatch) -> Mock:
     client = genai.Client
 
     def offline(*, http_options: types.HttpOptions, **kwargs: object) -> genai.Client:
-        http_options.client_args = {"transport": httpx2.MockTransport(handler)}
+        http_options.client_args = {**(http_options.client_args or {}), "transport": httpx2.MockTransport(handler)}
         return client(http_options=http_options, **kwargs)
 
     monkeypatch.setattr(genai, "Client", Mock(side_effect=offline))
@@ -239,3 +240,41 @@ def test_skip_evidence_for_invented_id(
     report = capsys.readouterr().out
     assert "B skipped" in report and "dummy_marker" not in report
     assert str(smoke.TRANSACTION) not in report
+
+
+def test_graph_attempt_reserve(settings: LLMSettings, transport: Mock) -> None:
+    settings = settings.model_copy(update={"llm_max_retries": 3, "llm_timeout_seconds": 7})
+    budget = InvestigationBudget()
+    transport.side_effect = [
+        httpx2.Response(503, json={}), httpx2.ReadTimeout("timeout"),
+        httpx2.Response(200, json=output("OK")), httpx2.Response(503, json={}),
+        httpx2.Response(503, json={}),
+    ]
+    with Gemini(settings, budget=budget) as gemini, patch("app.llm.gemini.sleep") as sleep:
+        budget.request()
+        with pytest.raises(GeminiError):
+            gemini.send("one")
+        assert budget.api_attempts == transport.call_count == 2
+        budget.request()
+        assert gemini.send("two") == "OK"
+        budget.request()
+        with pytest.raises(BudgetExhausted):
+            gemini.send("three")
+        assert budget.api_attempts == transport.call_count == 4
+        budget.request(final=True)
+        with pytest.raises(BudgetExhausted):
+            gemini.structured("final", smoke.Details)
+        assert budget.api_attempts == transport.call_count == 5
+        assert budget.logical_calls == 4 and budget.refinements == 2
+        sleep.assert_called_once_with(1)
+        for request in transport.call_args_list:
+            assert request.args[0].extensions["timeout"]["read"] == 30
+
+
+def test_graph_redirect_blocked(settings: LLMSettings, transport: Mock) -> None:
+    transport.return_value = httpx2.Response(307, headers={"Location": "/elsewhere"}, json={})
+    budget = InvestigationBudget()
+    with Gemini(settings, budget=budget) as gemini, pytest.raises(GeminiError):
+        budget.request()
+        gemini.send("hello")
+    assert budget.api_attempts == transport.call_count == 1
