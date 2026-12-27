@@ -5,7 +5,7 @@ from decimal import Decimal
 from uuid import UUID
 
 from app.investigations.contracts import (
-    Complaint, InvestigationContext, InvestigationInput, Receipt,
+    EMPLOYEE_ID, Complaint, InvestigationContext, InvestigationInput, Receipt,
 )
 
 from .common import Receipt as GeneratedReceipt
@@ -15,9 +15,6 @@ from .validate import fingerprint
 
 # Development streams from the approved snapshot, shuffled without evaluation groups.
 DEVELOPMENT_BASELINE = "3c1851fa9024e974500dd6f00aa8c11d212344b9839da8ce8c02bc577ffc00b8"
-
-# Simulated employee for local development only. This is not authentication.
-EMPLOYEE_ID = UUID("436b20fe-9121-4d81-9878-a148655060fc")
 
 
 def _project(data: Dataset, key: UUID) -> InvestigationInput:

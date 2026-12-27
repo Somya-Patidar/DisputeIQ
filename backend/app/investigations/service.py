@@ -1,0 +1,166 @@
+"""Synchronous investigation lifecycle for the single simulated M2 employee."""
+
+from typing import Literal
+from uuid import UUID, uuid4
+
+from pydantic import BaseModel, ValidationError
+from sqlalchemy import Engine, RowMapping, func, select
+from sqlalchemy.exc import SQLAlchemyError
+
+from app.agent.finalization import Assessment, Reference
+from app.agent.graph import M2_SNAPSHOT, run_investigation
+from app.db.models import Customer, Investigation
+from app.investigations.contracts import (
+    EMPLOYEE_ID, Complaint, Instant, InvestigationContext, InvestigationInput, InvestigationResult,
+)
+from app.investigations.persistence import deserialize_outcome, serialize_outcome
+
+TABLE = Investigation.__table__
+FailureCode = Literal["execution_failed", "invalid_outcome"]
+
+
+class NotFound(Exception):
+    """No visible customer or investigation."""
+
+
+class InvalidComplaint(Exception):
+    """The submission cannot be used at the fixed snapshot."""
+
+
+class PersistenceError(Exception):
+    def __init__(self, investigation_id: UUID):
+        self.investigation_id = investigation_id
+
+
+class CustomerOption(BaseModel):
+    customer_id: UUID
+    full_name: str
+
+
+class Citation(BaseModel):
+    ref: Reference
+    kind: str
+    basis: str
+    text: str
+
+
+class InvestigationView(BaseModel):
+    id: UUID
+    execution_status: Literal["running", "completed", "failed"]
+    effective_at: Instant
+    created_at: Instant
+    completed_at: Instant | None
+    failure_code: FailureCode | None
+    result: InvestigationResult | None = None
+    termination_reason: Literal["determined", "indeterminate", "fallback"] | None = None
+    explanation: str | None = None
+    explanation_source: Literal["assessment", "fallback", "deterministic"] | None = None
+    citations: tuple[Citation, ...] = ()
+    assessment: Assessment | None = None
+
+
+def customers(engine: Engine, limit: int, offset: int) -> list[CustomerOption]:
+    statement = (
+        select(Customer.customer_id, Customer.full_name)
+        .where(Customer.created_at <= M2_SNAPSHOT)
+        .order_by(Customer.full_name, Customer.customer_id).limit(limit).offset(offset)
+    )
+    with engine.connect() as db:
+        return [CustomerOption.model_validate(row) for row in db.execute(statement).mappings()]
+
+
+def _view(row: RowMapping) -> InvestigationView:
+    fields = {k: row[k] for k in (
+        "id", "execution_status", "effective_at", "created_at", "completed_at", "failure_code",
+    )}
+    if row["execution_status"] != "completed":
+        return InvestigationView(**fields)
+
+    out = deserialize_outcome(row["outcome"])
+    if (row["net_deduction"] != out.result.net_deduction
+            or row["outstanding_excess"] != out.result.outstanding_excess
+            or row["effective_at"] != M2_SNAPSHOT):
+        raise ValueError("Inconsistent stored investigation")
+    explanation = out.explanation
+    return InvestigationView(
+        **fields, result=out.result, termination_reason=out.termination_reason,
+        explanation=explanation.text, explanation_source=explanation.source,
+        citations=tuple(Citation(ref=f.ref, kind=f.kind, basis=f.basis, text=f.text)
+                        for f in explanation.facts),
+        assessment=explanation.assessment,
+    )
+
+
+def get_investigation(engine: Engine, investigation_id: UUID) -> InvestigationView:
+    with engine.connect() as db:
+        row = db.execute(select(TABLE).where(
+            TABLE.c.id == investigation_id, TABLE.c.employee_id == EMPLOYEE_ID,
+        )).mappings().one_or_none()
+    if row is None:
+        raise NotFound
+    try:
+        return _view(row)
+    except (ValueError, TypeError, ArithmeticError):
+        raise PersistenceError(investigation_id) from None
+
+
+def _finish(engine: Engine, investigation_id: UUID, *, outcome: dict[str, object] | None = None,
+            failure: FailureCode | None = None) -> InvestigationView:
+    if (outcome is None) == (failure is None):
+        raise ValueError("Expected exactly one terminal state")
+    result = deserialize_outcome(outcome).result if outcome is not None else None
+    statement = TABLE.update().where(
+        TABLE.c.id == investigation_id,
+        TABLE.c.employee_id == EMPLOYEE_ID,
+        TABLE.c.execution_status == "running",
+    ).values(
+        execution_status="failed" if failure else "completed",
+        completed_at=func.clock_timestamp(), failure_code=failure, outcome=outcome,
+        net_deduction=result.net_deduction if result else None,
+        outstanding_excess=result.outstanding_excess if result else None,
+    ).returning(TABLE)
+    with engine.begin() as db:
+        row = db.execute(statement).mappings().one_or_none()
+        if row is None:
+            raise PersistenceError(investigation_id)
+        return _view(row)
+
+
+def start_investigation(engine: Engine, customer_id: UUID, complaint: Complaint) -> InvestigationView:
+    context = InvestigationContext(customer_id=customer_id, employee_id=EMPLOYEE_ID, effective_at=M2_SNAPSHOT)
+    try:
+        case = InvestigationInput(context=context, complaint=complaint)
+    except ValidationError:
+        raise InvalidComplaint from None
+
+    key = uuid4()
+    try:
+        with engine.begin() as db:
+            if db.scalar(select(Customer.customer_id).where(
+                Customer.customer_id == customer_id, Customer.created_at <= M2_SNAPSHOT,
+            )) is None:
+                raise NotFound
+            db.execute(TABLE.insert().values(
+                id=key, **context.model_dump(), complaint=complaint.model_dump(mode="json"),
+            ))
+    except SQLAlchemyError:
+        raise PersistenceError(key) from None
+
+    # The running row is committed and the connection returned before either model call.
+    failure: FailureCode | None = None
+    stored = None
+    try:
+        outcome = run_investigation(case, engine)
+    except Exception:
+        failure = "execution_failed"
+    else:
+        try:
+            stored = serialize_outcome(outcome)
+        except Exception:
+            failure = "invalid_outcome"
+
+    try:
+        return _finish(engine, key, outcome=stored, failure=failure)
+    except (SQLAlchemyError, ValueError, TypeError, ArithmeticError):
+        # A lost commit acknowledgement is ambiguous. Never replay or overwrite the result.
+        raise PersistenceError(key) from None

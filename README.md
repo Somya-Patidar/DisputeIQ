@@ -2,14 +2,14 @@
 
 DisputeIQ is a simulated tool for issuing-bank employees investigating domestic Indian Visa debit card purchases at points of sale and online.
 
-**M0 and M1 complete.** The frontend and backend run independently. The investigation dashboard and case workflows are planned.
+**M0 and M1 complete.** The frontend and backend run independently. The M2 investigation backend is available. Dashboard integration is pending.
 
 ## What works today
 
 | Component | Implemented and verified |
 | --- | --- |
 | Frontend | A responsive React and TypeScript shell built with Vite, Tailwind CSS and shadcn/ui. It makes no backend requests. |
-| Backend | FastAPI serves `GET /health` independently of database configuration and availability. |
+| Backend | FastAPI lists customers, runs and persists investigations, and reloads saved results. `GET /health` remains independent of database and provider configuration. |
 | Database | SQLAlchemy and Psycopg 3 provide pooled PostgreSQL connections. Opt-in tests verify the development database, application role, pgvector and connection release. |
 | Banking models | Ten SQLAlchemy mappings and an initial Alembic migration. PostgreSQL constraints, runtime permissions and a migration round-trip were verified on `disputeiq_test`. A separate investigation mapping and migration were verified on `disputeiq_test` at `bad661726a74`. |
 | Synthetic data | Deterministic generation, validation and transactional development loading. Read-only verification matched 13,414 rows and all 400 development cases reconciled across 25 scenarios. |
@@ -125,7 +125,7 @@ python -m alembic -x target=test check
 python -W error -m pytest -q -m banking
 ```
 
-Expect `bad661726a74 (head)`. The tests require empty tables and exclusive use of the test database. Most fixtures roll back. To exercise a real runtime insert across two separate logins, the ORM permission test commits one synthetic customer with a fresh UUID, rolls back the investigation rows and removes only its own customer in cleanup. Inspect the test database if the process is interrupted. Pytest never runs migrations.
+Expect `bad661726a74 (head)`. The tests require empty tables and exclusive use of the test database. Most fixtures roll back. To exercise a real runtime insert across two separate logins, the ORM permission test commits one synthetic customer with a fresh UUID, rolls back the investigation rows and removes only its own customer in cleanup. The API acceptance tests also commit a development-only fixture and investigations across real connections and remove their fixture records on exit. Inspect the test database if the process is interrupted. Pytest never runs migrations.
 
 For a separate **destructive round-trip** on the empty, dedicated test database only, stop other test runs and verify the schema and data first. The online CLI downgrade locks and checks every application table at the installed revision for rows. Use `python -m alembic -x target=test downgrade 716314628ebb` to roll back just the investigation table. At base, check that only the empty Alembic tracking table remains and pgvector is still installed before reapplying.
 
@@ -206,6 +206,46 @@ To reconstruct associations offline, call `generate_dataset(seed=42, **OPTIONS)`
 
 For the isolated loader tests, run `backend/.venv/bin/python -W error -m pytest -q -m banking backend/tests/integration/test_load.py` from the root. They require empty migrated test tables and roll back every fixture.
 
+## M2 investigation API
+
+Use only the local synthetic environment. A fixed simulated employee can access the development customers at the approved banking cutoff of 2026-01-10 12:30 UTC. There is no employee login. Keep the server on loopback.
+
+| Request | Behavior |
+| --- | --- |
+| `GET /customers?limit=25&offset=0` | Returns customer IDs and names in stable name and ID order. Limit is 1–100 and offset is 0–10000. |
+| `POST /investigations` | Accepts only `customer_id` and `complaint`. Commits a running row, executes the graph once and saves the terminal state. |
+| `GET /investigations/{id}` | Reads the saved employee-scoped view without running the graph. |
+
+A normal POST **writes to the configured database and can call Gemini** when a key is configured. Use the restricted runtime login at revision `bad661726a74`. Each POST creates a new case. Read the returned `Location` to check state instead of repeating a submission. A 201 response can include a controlled fallback or an indeterminate finding. Execution completion leaves the complaint unresolved. Monetary strings preserve exact INR amounts and JSON null means unknown.
+
+Invalid requests return 422 and missing or inaccessible records return 404. A persisted execution failure returns 500 with a case ID and controlled failure code. Storage failures return 503. If an ID is available, check it with GET. An interrupted write can leave a running case that needs manual review.
+
+### Offline example with the approved development receipt
+
+Follow the isolated database setup above. From the repository root, with exclusive access to an empty migrated `disputeiq_test`, run
+
+```bash
+backend/.venv/bin/python -W error -m pytest -q -m banking \
+  backend/tests/integration/test_investigation_api.py::test_offline_development_case
+```
+
+This executable example uses FastAPI TestClient, mocked Gemini, and the development-only Copper Kite Cafe fixture. It exercises customer selection, POST and GET with real PostgreSQL commits and cleanup. No Uvicorn process or provider key is needed. The request inside the test uses the approved synthetic complaint and receipt.
+
+```python
+response = client.post("/investigations", json={
+    "customer_id": str(case.context.customer_id),
+    "complaint": case.complaint.model_dump(mode="json"),
+})
+assert response.status_code == 201
+saved = client.get(response.headers["location"]).json()
+assert saved == response.json()
+assert saved["result"] == {
+    "status": "unresolved", "net_deduction": "672.63", "outstanding_excess": "0.00",
+}
+```
+
+The two historical debits and corrective reversal appear in the evidence. Match assessment references to `citations[].ref` within this investigation. Internal posting and dispute IDs stay on the server.
+
 ## Backend tests
 
 Activate the virtual environment with `source backend/.venv/bin/activate` from the repository root or `source .venv/bin/activate` from `backend/`. Both directories use the same `pytest.ini`.
@@ -282,7 +322,7 @@ flowchart TD
   A --> DB
 ```
 
-The investigation service will coordinate evidence gathering and persistence. A bounded LangGraph agent will select evidence requests. Python rules will determine eligibility, and authorized handlers will recheck approvals before executing simulated actions.
+The investigation service coordinates evidence gathering and persistence. A bounded LangGraph agent selects evidence requests. Python rules will determine eligibility, and authorized handlers will recheck approvals before executing simulated actions.
 
 M2 uses the Gemini SDK directly. Groq integration and a shared provider interface are deferred until M7, subject to reliability and quota needs. Hybrid retrieval is planned using pypdf, local BGE embeddings, pgvector, BM25 and reciprocal rank fusion.
 
@@ -294,4 +334,4 @@ The evaluation plan covers 25 scenarios plus safety and fallback cases. Planned 
 
 ## Limits
 
-Use synthetic data only. DisputeIQ has no live banking integration and cannot move money. Document processing and model-driven investigations are future work. The simulator provides no compliance guarantee.
+Use synthetic data only. DisputeIQ has no live banking integration and cannot move money. Document processing and employee authentication are future work. The simulator provides no compliance guarantee.

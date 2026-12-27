@@ -10,6 +10,9 @@ from pydantic import (
     model_validator,
 )
 
+# Simulated employee for local development only. This is not authentication.
+EMPLOYEE_ID = UUID("436b20fe-9121-4d81-9878-a148655060fc")
+
 
 def _exact_amount(value: object) -> Decimal:
     if isinstance(value, bool) or not isinstance(value, (Decimal, str, int)):
