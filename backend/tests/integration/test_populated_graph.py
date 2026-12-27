@@ -1,5 +1,6 @@
 """Real PostgreSQL graph reads over rollback-only, connection-local fixtures."""
 
+import json
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from random import Random
@@ -49,13 +50,14 @@ def _empty(db: Connection) -> None:
         assert db.scalar(select(1).select_from(table).limit(1)) is None
 
 
-@pytest.mark.parametrize("ambiguous", [False, True], ids=["corrected", "ambiguous"])
-def test_populated_graph(ambiguous: bool) -> None:
+@pytest.mark.parametrize("mode", ["corrected", "ambiguous", "timeout", "quota", "refused", "retry"])
+def test_populated_graph(mode: str) -> None:
+    ambiguous = mode == "ambiguous"
     owner, other = _records(ambiguous)
     case = InvestigationInput(
         context=InvestigationContext(customer_id=owner.customer.customer_id,
                                      employee_id=UUID(int=1), effective_at=CUTOFF),
-        complaint=Complaint(text="Charged twice", receipts=(Receipt(
+        complaint=Complaint(text="I was charged twice and the extra debit is still outstanding.", receipts=(Receipt(
             merchant_name="Test Bakery", order_reference="order", amount=PRICE,
             currency="INR", issued_at=CUTOFF,
         ),)),
@@ -110,14 +112,46 @@ def test_populated_graph(ambiguous: bool) -> None:
     event.listen(engine, "checkout", lambda *args: lifecycle.append("checkout"))
     event.listen(engine, "checkin", lambda *args: lifecycle.append("released"))
 
-    def plan(request: httpx2.Request) -> httpx2.Response:
+    usage = {"total_input_tokens": 18, "total_output_tokens": 7, "total_tokens": 25}
+
+    def provider(request: httpx2.Request) -> httpx2.Response:
+        body = json.loads(request.content)
+        if "response_format" in body:
+            assert not ambiguous and lifecycle[-1] == "released"
+            assert "tools" not in body and isinstance(body["input"], str)
+            if mode == "quota":
+                return httpx2.Response(429, json={"error": {"code": 429}})
+            if mode == "timeout":
+                raise httpx2.ReadTimeout("offline timeout")
+            if mode == "refused":
+                return httpx2.Response(200, json={"status": "failed", "usage": usage,
+                                                  "errors": [{"code": "safety", "message": "blocked"}]})
+            if mode == "retry" and transport.call_count == 2:
+                return httpx2.Response(503, json={"error": {"code": 503}})
+            data = json.loads(body["input"].split("\n", 1)[1])
+            refs = {f["kind"]: f["ref"] for f in data["facts"]}
+            assert "Test Bakery" not in body["input"]
+            assert str(owner.customer.customer_id) not in body["input"]
+            answer = {
+                "claims": [
+                    {"topic": "charged_twice", "verdict": "supported",
+                     "evidence": [refs["debits"], refs["receipt"]]},
+                    {"topic": "excess_remains", "verdict": "contradicted",
+                     "evidence": [refs["balance"], refs["reversal"]]},
+                ],
+                "findings": [refs[k] for k in ("debits", "reversal", "balance")],
+                "concerns": [],
+            }
+            return httpx2.Response(200, json={"status": "completed", "usage": usage, "steps": [{
+                "type": "model_output", "content": [{"type": "text", "text": json.dumps(answer)}],
+            }]})
         assert not lifecycle
-        return httpx2.Response(200, json={"status": "requires_action", "steps": [{
+        return httpx2.Response(200, json={"status": "requires_action", "usage": usage, "steps": [{
             "type": "function_call", "name": "search_transactions", "id": "search",
             "arguments": {"amount": "31.47"},
         }]})
 
-    transport = Mock(side_effect=plan)
+    transport = Mock(side_effect=provider)
     client = genai.Client
 
     def offline(*, http_options: types.HttpOptions, **kwargs: object) -> genai.Client:
@@ -125,24 +159,43 @@ def test_populated_graph(ambiguous: bool) -> None:
                                     "transport": httpx2.MockTransport(transport)}
         return client(http_options=http_options, **kwargs)
 
-    settings = LLMSettings(_env_file=None, gemini_api_key="dummy")
+    settings = LLMSettings(_env_file=None, gemini_api_key="dummy", llm_max_retries=1)
     try:
-        with (patch("app.llm.gemini.LLMSettings", return_value=settings),
+        with (patch("app.llm.gemini.sleep"),
+              patch("app.llm.gemini.LLMSettings", return_value=settings),
               patch("app.llm.gemini.genai.Client", side_effect=offline)):
             out = run_investigation(case, engine)
-        transport.assert_called_once()
+        calls = 1 if ambiguous else 2
+        attempts = calls + int(mode in ("timeout", "retry"))
+        assert transport.call_count == attempts
         assert lifecycle == ["checkout", "reading", "rollback" if ambiguous else "discard", "released"]
         m = out.metrics
-        assert (m.logical_calls, m.api_attempts, m.refinements) == (1, 1, 0)
+        assert (m.logical_calls, m.api_attempts, m.refinements) == (calls, attempts, 0)
+        reports = 1 if mode in ("timeout", "quota", "ambiguous") else 2
+        assert (m.input_tokens, m.output_tokens, m.total_tokens) == (18 * reports, 7 * reports, 25 * reports)
+        assert m.usage_complete == (reports == attempts)
         assert out.result.status == "unresolved"
         assert reads[0][1] == (2 if ambiguous else 1)
         if ambiguous:
+            assert out.explanation.assessment is None
             assert len(reads) == m.tool_executions == 1
             assert out.fallback_reason == "clarification_required"
             assert out.reconciliation is None
             assert out.result.net_deduction is out.result.outstanding_excess is None
             return
         assert m.tool_executions == 3
+        if mode in ("timeout", "quota", "refused"):
+            assert out.explanation.source == "fallback" and out.explanation.assessment is None
+            assert out.explanation.failure == "generation_failed"
+        else:
+            assert out.explanation.source == "assessment"
+            assert [c.verdict for c in out.explanation.assessment.claims] == ["supported", "contradicted"]
+            assert out.explanation.text.index("2 posted debits") < out.explanation.text.index("The receipt")
+        for line in ("The calculation includes 2 posted debits totaling INR 62.94.",
+                     "Posted reversal credits total INR 31.47.",
+                     "The net deduction is INR 31.47. The outstanding excess is INR 0.00.",
+                     "No dispute record was visible", "complaint remains unresolved"):
+            assert line in out.explanation.text
         assert len(reads) == 8  # Discovery, six payment queries and the dispute lookup.
         assert "LEFT OUTER JOIN disputes" in reads[-1][0] and reads[-1][1] == 1
         assert out.termination_reason == "determined" and out.fallback_reason is None
