@@ -19,6 +19,7 @@ from app.agent.graph import (
 )
 from app.banking.evidence import Posting
 from app.investigations.contracts import InvestigationResult
+from app.rules.routing import Assertion, DisputeSource, Route, decide
 from app.rules.reconciliation import PairedResult, ReconciliationResult, duplicate_reason, reconcile_pair
 
 
@@ -202,27 +203,63 @@ class OutcomeV2(_Stored):
         return self
 
 
+class RoutingEvidence(_Stored):
+    assertion: Assertion
+    dispute_sources: tuple[DisputeSource, ...]
+    routing: Route
+
+
 def serialize_outcome(outcome: InvestigationOutcome) -> dict[str, object]:
-    """Return a JSON-compatible object suitable for Investigation.outcome."""
-    if isinstance(outcome.provenance, PairedEvidence):
-        stored = OutcomeV2.model_validate({"version": "v2", **asdict(outcome)})
-    else:
-        stored = OutcomeV1.model_validate({"version": "v1", **asdict(outcome)})
-    return stored.model_dump(mode="json")
+    fields = asdict(outcome)
+    extra = {key: fields.pop(key) for key in RoutingEvidence.model_fields}
+    contract = OutcomeV2 if isinstance(outcome.provenance, PairedEvidence) else OutcomeV1
+    version = "v2" if contract is OutcomeV2 else "v1"
+    data = contract.model_validate({"version": version, **fields}).model_dump(mode="json")
+    if outcome.routing is not None:
+        data.update(RoutingEvidence.model_validate(extra).model_dump(mode="json"), version="v3")
+        deserialize_outcome(data)
+    return data
 
 
 def deserialize_outcome(data: dict[str, object]) -> InvestigationOutcome:
-    """Use strict JSON validation so UUIDs, aware instants and tuples regain their types."""
     if not isinstance(data, dict):
         raise ValueError("Expected an outcome object")
+    extra = {}
+    if data.get("version") == "v3":
+        data = data.copy()
+        if not RoutingEvidence.model_fields.keys() <= data.keys():
+            raise ValueError("Missing routing evidence")
+        raw = {key: data.pop(key) for key in RoutingEvidence.model_fields}
+        proof = RoutingEvidence.model_validate_json(json.dumps(raw), strict=True)
+        if proof.model_dump(mode="json") != raw:
+            raise ValueError("Invalid routing evidence")
+        p = data.get("provenance")
+        data["version"] = "v2" if isinstance(p, dict) and "payments" in p else "v1"
+        extra = {key: getattr(proof, key) for key in raw}
     contract = OutcomeV2 if data.get("version") == "v2" else OutcomeV1
     stored = contract.model_validate_json(json.dumps(data, allow_nan=False), strict=True)
     if stored.model_dump(mode="json") != data:
         raise ValueError("Expected a complete canonical outcome")
+    if extra:
+        p = stored.provenance
+        sources = proof.dispute_sources
+        ids = tuple(d.dispute_id for d in sources)
+        if ids != (p.dispute_ids if p else ()):
+            raise ValueError("Dispute provenance mismatch")
+        txs = {tx.transaction.transaction_id for tx in p.payments} if isinstance(p, PairedEvidence) else (
+            {p.transaction_id} if p else set())
+        if any(d.transaction_id not in txs or d.opened_at > M2_SNAPSHOT or d.disputed_amount <= 0
+               or (d.status in ("CLOSED", "RESOLVED", "REJECTED") and d.closed_at is None)
+               or (d.closed_at and not d.opened_at <= d.closed_at <= M2_SNAPSHOT) for d in sources):
+            raise ValueError("Invalid dispute source")
+        r = stored.reconciliation
+        amount = p.receipts[0].amount if isinstance(p, PairedEvidence) else r.purchase_obligation if r else None
+        if decide(proof.assertion, stored.fallback_reason, stored.termination_reason, sources, amount) != proof.routing:
+            raise ValueError("Inconsistent routing decision")
     e = stored.explanation
     return InvestigationOutcome(
         stored.result, stored.reconciliation, stored.termination_reason, stored.fallback_reason,
-        stored.metrics, Explanation(e.text, e.source, e.facts, e.assessment, e.failure), stored.provenance,
+        stored.metrics, Explanation(e.text, e.source, e.facts, e.assessment, e.failure), stored.provenance, **extra,
     )
 
 

@@ -51,6 +51,7 @@ class Complaint(_Contract):
 
     text: NonBlank
     receipts: tuple[Receipt, ...] = ()
+    payment_recognition: Literal["recognized", "unrecognized", "unsure"] | None = None
 
 
 class InvestigationContext(_Contract):

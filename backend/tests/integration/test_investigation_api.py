@@ -23,7 +23,10 @@ from app.main import app
 from migrations.database import APP, MIGRATOR, guarded_connection, verify_identity
 from migrations.schema import check_test_schema
 from scripts.generation.development_input import DEVELOPMENT_BASELINE, _project, development_input
-from scripts.generation.dataset import generate_dataset
+from scripts.generation.common import Receipt as GeneratedReceipt
+from scripts.generation.dataset import Observation, generate_dataset
+from app.investigations.contracts import EMPLOYEE_ID, InvestigationContext
+from app.agent.graph import M2_SNAPSHOT
 from scripts.generation.load import OPTIONS
 from scripts.generation.validate import fingerprint
 
@@ -50,9 +53,12 @@ def development(snapshot, request):
         source = data.complaints[key]
         # The approved adapter verifies one receipt at a time against customer-owned attempts.
         inputs = [_project(replace(data, complaints={key: replace(source, evidence=(item,))}), key)
-                  for item in source.evidence]
-        case = InvestigationInput(context=inputs[0].context, complaint=Complaint(
-            text=source.text, receipts=tuple(item.complaint.receipts[0] for item in inputs),
+                  for item in source.evidence if isinstance(item, GeneratedReceipt)]
+        statements = [item.text for item in source.evidence if isinstance(item, Observation)
+                      and item.source == "customer" and item.recorded_at <= M2_SNAPSHOT]
+        case = InvestigationInput(context=InvestigationContext(customer_id=source.customer_id,
+            employee_id=EMPLOYEE_ID, effective_at=M2_SNAPSHOT), complaint=Complaint(
+            text=" ".join([source.text, *statements]), receipts=tuple(item.complaint.receipts[0] for item in inputs),
         ))
     else:
         case = development_input(development_only=True)
@@ -379,6 +385,7 @@ def test_duplicate_development(client, payload, runtime, provider, development, 
     assert response.status_code == 201
     body = response.json()
     assert body["termination_reason"] == "determined" and body["execution_status"] == "completed"
+    assert body["routing"]["action"] == "financial_review"
     assert body["result"] == {"status": "unresolved", "net_deduction": str(net),
                               "outstanding_excess": str(excess)}
     assert client.get(response.headers["location"]).json() == body
@@ -393,7 +400,7 @@ def test_duplicate_development(client, payload, runtime, provider, development, 
     assert r.purchase_obligation == (2 * price if scenario == "S3" else price)
     if scenario == "S1":
         assert body["outstanding_hold"] == str(price)
-    elif row["outcome"]["version"] == "v2":
+    elif "payments" in row["outcome"]["provenance"]:
         assert body["outstanding_hold"] == "0.00"
     else:
         assert body["outstanding_hold"] is None
@@ -423,3 +430,20 @@ def test_reject_substituted_receipt(client, payload, runtime, provider):
     result = client.get(response.headers["location"])
     assert result.status_code == 503 and "Other merchant" not in result.text
     assert provider.call_count == 1
+
+
+@pytest.mark.parametrize("development", [(f"S{i}", j) for i in range(6, 9) for j in range(16)], indirect=True)
+def test_development_routing(client, payload, development, request):
+    scenario, _ = request.node.callspec.params["development"]
+    response = client.post("/investigations", json=payload)
+    assert response.status_code == 201
+    body = response.json()
+    assert client.get(response.headers["location"]).json() == body
+    assert body["routing"]["action"] == {"S6": "urgent_review", "S7": "clarify", "S8": "existing_dispute"}[scenario]
+    if scenario == "S8":
+        price = development[0].complaint.receipts[0].amount
+        assert body["routing"]["dispute_statuses"] == ["UNDER_REVIEW"]
+        assert Decimal(body["result"]["outstanding_excess"]) == price
+        assert Decimal(body["result"]["net_deduction"]) == price * 2
+    else:
+        assert body["result"]["outstanding_excess"] is body["result"]["net_deduction"] is None

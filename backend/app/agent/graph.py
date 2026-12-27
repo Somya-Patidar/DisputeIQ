@@ -1,7 +1,7 @@
 """Bounded investigation of receipt-scoped purchases at the approved snapshot."""
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from time import monotonic
 from typing import Literal, TypedDict
@@ -23,6 +23,7 @@ from app.banking.evidence import PaymentEvidence, Posting
 from app.banking.search import TransactionCandidate
 from app.investigations.contracts import Instant, InvestigationInput, InvestigationResult, Receipt
 from app.llm.gemini import Gemini, GeminiError
+from app.rules.routing import Assertion, DisputeSource, Route, decide, recognition
 from app.rules.reconciliation import (
     PairedResult, ReconciliationResult, matches_receipt, reconcile_pair, reconcile_payment,
 )
@@ -59,6 +60,10 @@ class InvestigationOutcome:
     metrics: Metrics
     explanation: Explanation
     provenance: EvidenceProvenance | PairedEvidence | None = None
+
+    assertion: Assertion | None = None
+    dispute_sources: tuple[DisputeSource, ...] = ()
+    routing: Route | None = None
 
 
 class _State(TypedDict):
@@ -146,6 +151,8 @@ def _discover(run: _Run, db: Connection) -> tuple[tuple[str, TransactionCandidat
         receipt = run.case.complaint.receipts[0]
         _dispatch(run, db, SEARCH, {"amount": format(receipt.amount, "f")})
     canonical = run.tools.discoveries[-1]
+    if canonical.canonical and len(canonical.candidates) > 2:
+        raise _Stop("unsupported_attempts")
     if not canonical.canonical or canonical.has_more:
         raise _Stop("incomplete_discovery")
     if not first.canonical and not _consistent(first, canonical):
@@ -308,7 +315,7 @@ _builder.add_edge("finalize", END)
 _graph = _builder.compile()
 
 
-def run_investigation(case: InvestigationInput, engine: Engine) -> InvestigationOutcome:
+def _financial_investigation(case: InvestigationInput, engine: Engine) -> InvestigationOutcome:
     """Only a trusted caller can supply the identity and read-only banking engine."""
     started = monotonic()
     budget = InvestigationBudget()
@@ -318,6 +325,8 @@ def run_investigation(case: InvestigationInput, engine: Engine) -> Investigation
         case = InvestigationInput.model_validate(case.model_dump(warnings=False))
     except (ValidationError, OverflowError):
         return _outcome(budget, started, "invalid_scope")
+    if len(case.complaint.receipts) > 2:
+        return _outcome(budget, started, "unsupported_receipts")
     if receipt_scope(case.complaint.receipts) is None:
         return _outcome(budget, started, "receipt_scope_required")
     if case.context.effective_at != M2_SNAPSHOT:
@@ -329,8 +338,21 @@ def run_investigation(case: InvestigationInput, engine: Engine) -> Investigation
         try:
             _graph.invoke({"fallback": None}, {"recursion_limit": RECURSION_LIMIT}, context=run)
         except GraphRecursionError:
-            return _outcome(
+            run.outcome = _outcome(
                 budget, started, "recursion_limit", run.reconciliation, provenance=_provenance(run),
             )
         assert run.outcome is not None
-        return run.outcome
+        records = tuple(
+            DisputeSource.from_record(d) for ref in run.selected_refs for d in run.tools.disputes[ref]
+        ) if run.outcome.provenance else ()
+        return replace(run.outcome, dispute_sources=records)
+
+
+def run_investigation(case: InvestigationInput, engine: Engine) -> InvestigationOutcome:
+    out = _financial_investigation(case, engine)
+    if out.fallback_reason == "invalid_scope":
+        return out
+    assertion = recognition(case.complaint)
+    amount = case.complaint.receipts[0].amount if case.complaint.receipts else None
+    routing = decide(assertion, out.fallback_reason, out.termination_reason, out.dispute_sources, amount)
+    return replace(out, assertion=assertion, routing=routing)

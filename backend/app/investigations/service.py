@@ -14,6 +14,7 @@ from app.investigations.contracts import (
     EMPLOYEE_ID, AggregateMoney, Complaint, Instant, InvestigationContext, InvestigationInput, InvestigationResult,
 )
 from app.investigations.persistence import deserialize_outcome, serialize_outcome
+from app.rules.routing import Route, recognition
 from app.rules.reconciliation import PairedResult
 
 TABLE = Investigation.__table__
@@ -52,6 +53,7 @@ class InvestigationView(BaseModel):
     created_at: Instant
     completed_at: Instant | None
     failure_code: FailureCode | None
+    routing: Route | None = None
     result: InvestigationResult | None = None
     outstanding_hold: AggregateMoney | None = None
     termination_reason: Literal["determined", "indeterminate", "fallback"] | None = None
@@ -83,7 +85,10 @@ def _view(row: RowMapping) -> InvestigationView:
             or row["outstanding_excess"] != out.result.outstanding_excess
             or row["effective_at"] != M2_SNAPSHOT):
         raise ValueError("Inconsistent stored investigation")
-    receipts = Complaint.model_validate(row["complaint"]).receipts
+    complaint = Complaint.model_validate(row["complaint"])
+    if out.routing and recognition(complaint) != out.assertion:
+        raise ValueError("Inconsistent customer assertion")
+    receipts = complaint.receipts
     if isinstance(out.provenance, PairedEvidence) and receipts != out.provenance.receipts:
         raise ValueError("Inconsistent paired receipts")
     if isinstance(out.provenance, EvidenceProvenance):
@@ -94,7 +99,7 @@ def _view(row: RowMapping) -> InvestigationView:
             raise ValueError("Inconsistent receipt")
     explanation = out.explanation
     return InvestigationView(
-        **fields, result=out.result, termination_reason=out.termination_reason,
+        **fields, routing=out.routing, result=out.result, termination_reason=out.termination_reason,
         outstanding_hold=out.reconciliation.outstanding_hold if isinstance(out.reconciliation, PairedResult) else None,
         explanation=explanation.text, explanation_source=explanation.source,
         citations=tuple(Citation(ref=f.ref, kind=f.kind, basis=f.basis, text=f.text)

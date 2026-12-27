@@ -712,7 +712,7 @@ def test_durable_sources(script: Script) -> None:
     })
     out = run_investigation(CASE, script.engine)
     stored = serialize_outcome(out)
-    assert stored["version"] == "v1"
+    assert stored["version"] == "v3"
     assert stored["provenance"]["effective_at"] == "2026-01-10T12:30:00Z"
     assert stored["provenance"]["postings"][0]["entry_id"] == str(UUID(int=6))
     assert stored["provenance"]["postings"][0]["amount"] == "19.55"
@@ -831,7 +831,7 @@ def test_same_order_attempts(script, status, reason, net, excess, hold):
     assert sources.authorization_ids == (UUID(int=20), UUID(int=30))
     assert sources.related_transaction_id == OTHER.transaction_id and not sources.posting_ids
     stored = serialize_outcome(out)
-    assert stored["version"] == "v2"
+    assert stored["version"] == "v3"
     stored["provenance"]["payments"][1]["transaction"]["merchant_id"] = str(UUID(int=909))
     with pytest.raises(ValueError):
         deserialize_outcome(stored)
@@ -970,3 +970,91 @@ def test_uncounted_row_cannot_shadow_another_attempts_posting(script):
     })]
     out = run_investigation(CASE, script.engine)
     assert out.fallback_reason == "contradictory_evidence" and out.provenance is None
+
+
+@pytest.mark.parametrize("text,selection,action", [
+    ("I do not recognize this charge", None, "urgent_review"),
+    ("I didn't make this purchase twice.", None, "clarify"),
+    ("I never made that purchase.", None, "urgent_review"),
+    ("I recognize one. I didn't authorize the other.", None, "urgent_review"),
+    ("I didn't say I do not recognize this purchase.", None, "clarify"),
+    ("My balance fell twice.", "unrecognized", "urgent_review"),
+    ("I'm not sure if this payment is mine", "unsure", "clarify"),
+])
+def test_receiptless_recognition(script, text, selection, action):
+    case = CASE.model_copy(update={"complaint": Complaint(text=text, payment_recognition=selection)})
+    out = round_trip(run_investigation(case, script.engine))
+    assert out.routing.action == action and out.result.net_deduction is None
+    script.search.assert_not_called()
+
+
+@pytest.mark.parametrize("status,category,action", [
+    ("OPEN", "DUPLICATE", "existing_dispute"), ("UNDER_REVIEW", "DUPLICATE", "existing_dispute"),
+    ("AWAITING_INFORMATION", "DUPLICATE", "existing_dispute"),
+    ("RESOLVED", "DUPLICATE", "manual_review"), ("REJECTED", "DUPLICATE", "manual_review"),
+    ("CLOSED", "DUPLICATE", "manual_review"), ("OPEN", "MISSING_REFUND", "financial_review"),
+])
+def test_dispute_routing(script, status, category, action):
+    terminal = status in ("RESOLVED", "REJECTED", "CLOSED")
+    record = DisputeEvidence(transaction_id=TX.transaction_id, dispute_id=UUID(int=101),
+        dispute_reference="private", category=category, disputed_amount="19.55", status=status,
+        opened_at=START, due_at=None, closed_at=NOW if terminal else None)
+    script.disputes.return_value = (record,)
+    out = round_trip(run_investigation(CASE, script.engine))
+    assert out.routing.action == action
+    stored = serialize_outcome(out)
+    stored["routing"]["action"] = "urgent_review"
+    with pytest.raises(ValueError):
+        deserialize_outcome(stored)
+
+
+def test_denial_with_multiple_disputes_and_reversal(script):
+    script.payment.return_value = reversed_payment("19.55")
+    script.disputes.return_value = tuple(DisputeEvidence(transaction_id=TX.transaction_id,
+        dispute_id=UUID(int=i), dispute_reference="private", category="DUPLICATE", disputed_amount="19.55",
+        status=status, opened_at=START, due_at=None, closed_at=None) for i, status in [(70, "OPEN"), (71, "UNDER_REVIEW")])
+    case = CASE.model_copy(update={"complaint": Complaint(text="I did not authorize this payment.", receipts=(RECEIPT,))})
+    out = round_trip(run_investigation(case, script.engine))
+    assert out.routing.action == "urgent_review" and out.routing.dispute_statuses == ("OPEN", "UNDER_REVIEW")
+    assert out.result.outstanding_excess == Decimal("0.00")
+
+
+def test_third_payment_requires_manual_review(script):
+    third = OTHER.model_copy(update={"transaction_id": UUID(int=333)})
+    script.search.return_value = page(TX, OTHER, third)
+    out = round_trip(run_investigation(CASE, script.engine))
+    assert out.routing.action == "manual_review" and out.fallback_reason == "unsupported_attempts"
+    assert out.result.net_deduction is None
+    script.payment.assert_not_called()
+
+
+def test_paired_second_attempt_dispute(script):
+    retry = OTHER.model_copy(update={"merchant_order_reference": "order"})
+    script.search.return_value = page(TX, retry)
+    script.payment.side_effect = [attempt(TX, 20), attempt(retry, 30)]
+    script.disputes.side_effect = [(), (DisputeEvidence(transaction_id=retry.transaction_id,
+        dispute_id=UUID(int=222), dispute_reference="private", category="DUPLICATE", disputed_amount="19.55",
+        status="OPEN", opened_at=NOW, closed_at=None, due_at=None),)]
+    out = round_trip(run_investigation(CASE, script.engine))
+    assert out.routing.action == "existing_dispute"
+    assert out.dispute_sources[0].transaction_id == retry.transaction_id
+
+
+def test_dispute_with_provisional_recovery(script):
+    sample = reversed_payment("19.55")
+    script.payment.return_value = sample.model_copy(update={
+        "transaction": sample.transaction.model_copy(update={"processing_status": None}),
+    })
+    script.disputes.return_value = (DisputeEvidence(transaction_id=TX.transaction_id,
+        dispute_id=UUID(int=70), dispute_reference="private", category="DUPLICATE", disputed_amount="19.55",
+        status="OPEN", opened_at=START, due_at=None, closed_at=None),)
+    out = round_trip(run_investigation(CASE, script.engine))
+    assert out.result.outstanding_excess == Decimal("0.00") and out.termination_reason == "indeterminate"
+    assert out.routing.action == "manual_review" and out.routing.dispute_statuses == ("OPEN",)
+
+
+def test_counts_conflict_even_with_receipt(script):
+    complaint = Complaint(text="I made only one purchase. I made two purchases.", receipts=(RECEIPT,))
+    out = round_trip(run_investigation(CASE.model_copy(update={"complaint": complaint}), script.engine))
+    assert out.routing.action == "clarify" and "one and two" in out.routing.instruction
+    assert out.result.net_deduction == Decimal("39.10")
