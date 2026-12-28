@@ -1,10 +1,12 @@
 """Synchronous investigation lifecycle for the single simulated M2 employee."""
 
+from datetime import datetime
+from time import sleep
 from typing import Literal
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ValidationError
-from sqlalchemy import Engine, RowMapping, func, select
+from sqlalchemy import Connection, Engine, RowMapping, func, select
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.agent.finalization import Assessment, Reference
@@ -14,6 +16,8 @@ from app.investigations.contracts import (
     EMPLOYEE_ID, AggregateMoney, Complaint, Instant, InvestigationContext, InvestigationInput, InvestigationResult,
 )
 from app.investigations.persistence import deserialize_outcome, serialize_outcome
+from app.retrieval.recommend import recommend
+from app.investigations.policy_v4 import Recommendation
 from app.rules.routing import Route, recognition
 from app.rules.reconciliation import PairedResult
 
@@ -53,6 +57,7 @@ class InvestigationView(BaseModel):
     created_at: Instant
     completed_at: Instant | None
     failure_code: FailureCode | None
+    policy: Recommendation | None = None
     routing: Route | None = None
     result: InvestigationResult | None = None
     outstanding_hold: AggregateMoney | None = None
@@ -104,7 +109,7 @@ def _view(row: RowMapping) -> InvestigationView:
         explanation=explanation.text, explanation_source=explanation.source,
         citations=tuple(Citation(ref=f.ref, kind=f.kind, basis=f.basis, text=f.text)
                         for f in explanation.facts),
-        assessment=explanation.assessment,
+        assessment=explanation.assessment, policy=out.policy.recommendation if out.policy else None,
     )
 
 
@@ -121,6 +126,24 @@ def get_investigation(engine: Engine, investigation_id: UUID) -> InvestigationVi
         raise PersistenceError(investigation_id) from None
 
 
+def _completion_time(db: Connection, key: UUID) -> datetime:
+    # A small backwards wall-clock adjustment can otherwise violate completion_time.
+    # Recheck the database clock once. Never substitute an estimated timestamp.
+    row = db.execute(select(TABLE.c.created_at, func.clock_timestamp()).where(
+        TABLE.c.id == key, TABLE.c.employee_id == EMPLOYEE_ID, TABLE.c.execution_status == "running",
+    )).one_or_none()
+    if row is None:
+        raise PersistenceError(key)
+    created, now = row
+    delay = (created - now).total_seconds()
+    if 0 < delay <= 0.25:
+        sleep(delay)
+        now = db.scalar(select(func.clock_timestamp()))
+    if now < created:
+        raise PersistenceError(key)
+    return now
+
+
 def _finish(engine: Engine, investigation_id: UUID, *, outcome: dict[str, object] | None = None,
             failure: FailureCode | None = None) -> InvestigationView:
     if (outcome is None) == (failure is None):
@@ -132,12 +155,12 @@ def _finish(engine: Engine, investigation_id: UUID, *, outcome: dict[str, object
         TABLE.c.execution_status == "running",
     ).values(
         execution_status="failed" if failure else "completed",
-        completed_at=func.clock_timestamp(), failure_code=failure, outcome=outcome,
+        failure_code=failure, outcome=outcome,
         net_deduction=result.net_deduction if result else None,
         outstanding_excess=result.outstanding_excess if result else None,
     ).returning(TABLE)
     with engine.begin() as db:
-        row = db.execute(statement).mappings().one_or_none()
+        row = db.execute(statement.values(completed_at=_completion_time(db, investigation_id))).mappings().one_or_none()
         if row is None:
             raise PersistenceError(investigation_id)
         return _view(row)
@@ -172,7 +195,7 @@ def start_investigation(engine: Engine, customer_id: UUID, complaint: Complaint)
         failure = "execution_failed"
     else:
         try:
-            stored = serialize_outcome(outcome)
+            stored = serialize_outcome(recommend(outcome, engine))
         except Exception:
             failure = "invalid_outcome"
 

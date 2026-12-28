@@ -7,7 +7,7 @@ from decimal import Decimal
 from typing import Literal, Self
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, model_validator
 
 from app.agent.budget import Metrics
 from app.agent.finalization import (
@@ -18,6 +18,7 @@ from app.agent.graph import (
     M2_SNAPSHOT, EvidenceProvenance, InvestigationOutcome, PairedEvidence, fallback_explanation,
 )
 from app.banking.evidence import Posting
+from app.investigations.policy_v4 import PolicyRecord, validate_policy
 from app.investigations.contracts import InvestigationResult
 from app.rules.routing import Assertion, DisputeSource, Route, decide
 from app.rules.reconciliation import PairedResult, ReconciliationResult, duplicate_reason, reconcile_pair
@@ -122,7 +123,7 @@ class OutcomeV1(_Stored):
     provenance: EvidenceProvenance | None
 
     @model_validator(mode="after")
-    def check_outcome(self) -> Self:
+    def check_outcome(self, info: ValidationInfo) -> Self:
         _validate_metrics(self.metrics)
         r, e, p = self.reconciliation, self.explanation, self.provenance
         if self.result.status != "unresolved":
@@ -155,6 +156,7 @@ class OutcomeV1(_Stored):
             raise ValueError("Facts differ from their scoped evidence")
         if self.fallback_reason is not None or (
             (e.source == "deterministic") != (r.determination == "indeterminate")
+            and not (info.context == "denied" and e.source == "deterministic")
         ):
             raise ValueError("Unexpected explanation source")
         if e.assessment is not None and not grounded(e.assessment, e.facts, r):
@@ -210,13 +212,19 @@ class RoutingEvidence(_Stored):
 
 
 def serialize_outcome(outcome: InvestigationOutcome) -> dict[str, object]:
+    if outcome.policy and (not outcome.routing or outcome.events != outcome.policy.events):
+        raise ValueError("Policy requires consistent event and routing provenance")
     fields = asdict(outcome)
+    fields.pop("events")
+    fields.pop("policy")
     extra = {key: fields.pop(key) for key in RoutingEvidence.model_fields}
     contract = OutcomeV2 if isinstance(outcome.provenance, PairedEvidence) else OutcomeV1
     version = "v2" if contract is OutcomeV2 else "v1"
-    data = contract.model_validate({"version": version, **fields}).model_dump(mode="json")
+    data = contract.model_validate({"version": version, **fields}, context=outcome.assertion).model_dump(mode="json")
     if outcome.routing is not None:
         data.update(RoutingEvidence.model_validate(extra).model_dump(mode="json"), version="v3")
+        if outcome.policy is not None:
+            data.update(version="v4", policy=outcome.policy.model_dump(mode="json"))
         deserialize_outcome(data)
     return data
 
@@ -225,6 +233,15 @@ def deserialize_outcome(data: dict[str, object]) -> InvestigationOutcome:
     if not isinstance(data, dict):
         raise ValueError("Expected an outcome object")
     extra = {}
+    policy = None
+    if data.get("version") == "v4":
+        data = data.copy()
+        raw_policy = data.pop("policy", None)
+        policy = PolicyRecord.model_validate_json(json.dumps(raw_policy, allow_nan=False), strict=True)
+        if policy.model_dump(mode="json") != raw_policy:
+            raise ValueError("Noncanonical policy outcome")
+        _validate_metrics(policy.metrics)
+        data["version"] = "v3"
     if data.get("version") == "v3":
         data = data.copy()
         if not RoutingEvidence.model_fields.keys() <= data.keys():
@@ -237,7 +254,8 @@ def deserialize_outcome(data: dict[str, object]) -> InvestigationOutcome:
         data["version"] = "v2" if isinstance(p, dict) and "payments" in p else "v1"
         extra = {key: getattr(proof, key) for key in raw}
     contract = OutcomeV2 if data.get("version") == "v2" else OutcomeV1
-    stored = contract.model_validate_json(json.dumps(data, allow_nan=False), strict=True)
+    stored = contract.model_validate_json(json.dumps(data, allow_nan=False), strict=True,
+                                          context=extra.get("assertion"))
     if stored.model_dump(mode="json") != data:
         raise ValueError("Expected a complete canonical outcome")
     if extra:
@@ -257,10 +275,14 @@ def deserialize_outcome(data: dict[str, object]) -> InvestigationOutcome:
         if decide(proof.assertion, stored.fallback_reason, stored.termination_reason, sources, amount) != proof.routing:
             raise ValueError("Inconsistent routing decision")
     e = stored.explanation
-    return InvestigationOutcome(
+    outcome = InvestigationOutcome(
         stored.result, stored.reconciliation, stored.termination_reason, stored.fallback_reason,
-        stored.metrics, Explanation(e.text, e.source, e.facts, e.assessment, e.failure), stored.provenance, **extra,
+        stored.metrics, Explanation(e.text, e.source, e.facts, e.assessment, e.failure), stored.provenance,
+        events=policy.events if policy else (), policy=policy, **extra,
     )
+    if policy:
+        validate_policy(outcome, policy)
+    return outcome
 
 
 @dataclass(frozen=True)

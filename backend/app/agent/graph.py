@@ -1,13 +1,12 @@
 """Bounded investigation of receipt-scoped purchases at the approved snapshot."""
 
 import json
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from time import monotonic
 from typing import Literal, TypedDict
 from uuid import UUID
 
-from google.genai import interactions
 from langgraph.errors import GraphRecursionError
 from langgraph.graph import END, START, StateGraph
 from langgraph.runtime import Runtime
@@ -23,6 +22,7 @@ from app.banking.evidence import PaymentEvidence, Posting
 from app.banking.search import TransactionCandidate
 from app.investigations.contracts import Instant, InvestigationInput, InvestigationResult, Receipt
 from app.llm.gemini import Gemini, GeminiError
+from app.investigations.policy_v4 import Event, PolicyRecord
 from app.rules.routing import Assertion, DisputeSource, Route, decide, recognition
 from app.rules.reconciliation import (
     PairedResult, ReconciliationResult, matches_receipt, reconcile_pair, reconcile_payment,
@@ -64,6 +64,8 @@ class InvestigationOutcome:
     assertion: Assertion | None = None
     dispute_sources: tuple[DisputeSource, ...] = ()
     routing: Route | None = None
+    events: tuple[Event, ...] = field(default=(), compare=False)
+    policy: PolicyRecord | None = None
 
 
 class _State(TypedDict):
@@ -78,7 +80,7 @@ class _Run:
     engine: Engine
     budget: InvestigationBudget
     started: float
-    pending: interactions.FunctionCallStep | None = None
+    search_arguments: object = None
     selected_refs: tuple[str, ...] = ()
     reconciliation: ReconciliationResult | None = None
     outcome: InvestigationOutcome | None = None
@@ -87,6 +89,9 @@ class _Run:
 def _plan(state: _State, runtime: Runtime[_Run]) -> _State:
     run = runtime.context
     receipt = run.case.complaint.receipts[0]
+    if recognition(run.case.complaint) == "denied":
+        run.search_arguments = {"amount": format(receipt.amount, "f")}
+        return {"fallback": None}
     data = json.dumps({
         "complaint": minimize(run.case.complaint.text), "merchant_name": minimize(receipt.merchant_name),
         "amount": format(receipt.amount, "f"), "currency": receipt.currency,
@@ -116,7 +121,7 @@ def _plan(state: _State, runtime: Runtime[_Run]) -> _State:
     prepared = run.tools.prepare_search(call.arguments)
     if isinstance(prepared, str):
         return {"fallback": prepared}
-    run.pending = call
+    run.search_arguments = call.arguments
     return {"fallback": None}
 
 
@@ -144,8 +149,7 @@ def _consistent(earlier: Discovery, canonical: Discovery) -> bool:
 
 
 def _discover(run: _Run, db: Connection) -> tuple[tuple[str, TransactionCandidate], ...]:
-    assert run.pending is not None
-    _dispatch(run, db, SEARCH, run.pending.arguments)
+    _dispatch(run, db, SEARCH, run.search_arguments)
     first = run.tools.discoveries[-1]
     if not first.canonical:
         receipt = run.case.complaint.receipts[0]
@@ -345,7 +349,10 @@ def _financial_investigation(case: InvestigationInput, engine: Engine) -> Invest
         records = tuple(
             DisputeSource.from_record(d) for ref in run.selected_refs for d in run.tools.disputes[ref]
         ) if run.outcome.provenance else ()
-        return replace(run.outcome, dispute_sources=records)
+        events = tuple(Event(channel=run.tools.payments[ref].transaction.channel,
+                             initiated_at=run.tools.payments[ref].transaction.initiated_at)
+                       for ref in run.selected_refs) if run.outcome.provenance else ()
+        return replace(run.outcome, dispute_sources=records, events=events)
 
 
 def run_investigation(case: InvestigationInput, engine: Engine) -> InvestigationOutcome:

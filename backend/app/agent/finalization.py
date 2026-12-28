@@ -15,6 +15,7 @@ from app.banking.evidence import PaymentEvidence
 from app.investigations.contracts import Complaint
 from app.llm.gemini import Gemini, GeminiError
 from app.rules.reconciliation import PairedResult, ReconciliationResult
+from app.rules.routing import recognition
 
 Topic = Literal["charged_twice", "excess_remains", "reversal_posted",
                 "refund_posted", "dispute_recorded", "unclear"]
@@ -259,6 +260,8 @@ def explain(complaint: Complaint, payment: PaymentEvidence, disputes: tuple[Disp
     facts = project(complaint, payment, disputes, result)
     fallback = _render(facts, result, None)
     if result.determination == "indeterminate":
+        return Explanation(fallback, "deterministic", facts)
+    if recognition(complaint) == "denied":
         return Explanation(fallback, "deterministic", facts)
     prompt = _prompt(complaint, facts, result)
     try:
