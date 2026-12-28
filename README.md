@@ -225,6 +225,25 @@ PYTHONPATH=backend backend/.venv/bin/python -m scripts.ingestion.policies --enco
 
 The second command checks local embeddings without database writes. After separate development migration and ingestion approval, `--apply` in place of `--encode` persists the corpus. Keep PDFs, extracted spans and database backups private. Offsets address the pinned extractor's page strings or the original Markdown. Consult the original for visual layout. Search text collapses whitespace and is unsuitable for verbatim quotation. RBI citations acknowledge the Reserve Bank of India. Attribution implies no endorsement. The DisputeIQ SOP is fictional.
 
+## Local retrieval and frozen development evaluation
+
+`backend/app/retrieval/search.py` exposes `Retriever(engine).search(Query(...), method)`. Supply verified purchase scope and timestamps through `Applicability`. Use the restricted runtime engine. Event rules require a dated event, while the procedure uses the review instant. The reviewed snapshot caps both. The commercial-bank provision additionally requires confirmed institution type. Retrieval returns candidate passages for review. Scores alone cannot establish answerability.
+
+Methods are `metadata` (ascending stable parent ID), `bm25`, `dense` and `rrf`. Lexical and dense lists each admit ten children. Ties use ascending child ID. RRF adds reciprocal ranks with constant 60 per child. A parent's strongest child determines its position among up to five parents. Each result includes the complete normalized section, attribution, locator, source offsets and matched child ranks. Consult original spans for quotations.
+
+The 40 independently reviewed questions in `evaluation/benchmarks/policy_reviewed.csv` are pinned by SHA-256. The full required and supporting IDs are space-separated. Readable labels use C for circular paragraphs, A for Annex General Instructions, Cards for the shared purchase rows, D for Chapter IV D and decimal numbers for SOP headings. Scope identifies the SOP preamble. Only required IDs count for recall. Unsupported questions are reported separately, including whether any candidates were returned.
+
+With the approved development corpus installed and the pinned CPU model provisioned, run from the repository root using the read-only runtime role. The local JSON contains IDs, ranks, counts and timings. Keep results out of version control.
+
+```bash
+mkdir -p evaluation/results
+PYTHONPATH=backend HF_HUB_OFFLINE=1 backend/.venv/bin/python -W error -m evaluation.benchmarks.policy > evaluation/results/policy_m42_rerun.json
+```
+
+The harness verifies the reviewed digest before ranking. Each method runs in a fresh process. First load includes local encoder initialization where applicable and the first search. Three full passes after warm-up supply median and nearest-rank P95 latency over all 40 questions. Only the 34 answerable questions enter macro parent Recall@1/3/5, MRR@5 and complete required coverage@5. Multi-section and mixed-authority subsets have six and three questions respectively. Full and returned context estimates count BGE WordPieces for normalized sections with attribution and locators. Generation budgets and answer quality remain untested.
+
+In the original untuned development run, the top five parents contained every required provision for 8/34 questions with metadata, 30/34 with BM25, 30/34 with dense retrieval and 31/34 with RRF. On the six multi-section questions, the corresponding counts were 1, 4, 2 and 3. All four methods returned candidates for five of the six unsupported questions. This small benchmark measures retrieval coverage only. It does not establish reliable abstention or a general advantage for hybrid retrieval.
+
 ## M2 investigation API
 
 Use only the local synthetic environment. A fixed simulated employee can access the development customers at the approved banking cutoff of 2026-01-10 12:30 UTC. There is no employee login. Keep the server on loopback.
@@ -345,7 +364,7 @@ flowchart TD
 
 The investigation service coordinates evidence gathering and persistence. A bounded LangGraph agent selects evidence requests. Python rules will determine eligibility, and authorized handlers will recheck approvals before executing simulated actions.
 
-M2 uses the Gemini SDK directly. Groq integration and a shared provider interface are deferred until M7, subject to reliability and quota needs. Hybrid retrieval is planned using pypdf, local BGE embeddings, pgvector, BM25 and reciprocal rank fusion.
+M2 uses the Gemini SDK directly. Groq integration and a shared provider interface are deferred until M7, subject to reliability and quota needs. The standalone policy evaluator compares metadata, BM25, local BGE with pgvector and reciprocal rank fusion. Investigation integration remains pending.
 
 ### Roadmap and evaluation
 
