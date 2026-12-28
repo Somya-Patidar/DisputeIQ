@@ -125,7 +125,7 @@ python -m alembic -x target=test check
 python -W error -m pytest -q -m banking
 ```
 
-Expect `bad661726a74 (head)`. The tests require empty tables and exclusive use of the test database. Most fixtures roll back. To exercise a real runtime insert across two separate logins, the ORM permission test commits one synthetic customer with a fresh UUID, rolls back the investigation rows and removes only its own customer in cleanup. The API acceptance tests also commit a development-only fixture and investigations across real connections and remove their fixture records on exit. Inspect the test database if the process is interrupted. Pytest never runs migrations.
+Expect `e493a27b19df (head)`. The tests require empty tables and exclusive use of the test database. Most fixtures roll back. To exercise a real runtime insert across two separate logins, the ORM permission test commits one synthetic customer with a fresh UUID, rolls back the investigation rows and removes only its own customer in cleanup. The API acceptance tests also commit a development-only fixture and investigations across real connections and remove their fixture records on exit. Inspect the test database if the process is interrupted. Pytest never runs migrations.
 
 For a separate **destructive round-trip** on the empty, dedicated test database only, stop other test runs and verify the schema and data first. The online CLI downgrade locks and checks every application table at the installed revision for rows. Use `python -m alembic -x target=test downgrade 716314628ebb` to roll back just the investigation table. At base, check that only the empty Alembic tracking table remains and pgvector is still installed before reapplying.
 
@@ -180,7 +180,7 @@ DISPUTEIQ_TEST_CASES_PER_SCENARIO=20 backend/.venv/bin/python -W error -m pytest
 
 ### Populate and verify local development banking data
 
-Use the locked Python 3.12 environment and the local database settings above. Both URLs must specify `127.0.0.1:5432`, database `disputeiq` and no query parameters. The loader requires the ten banking tables in `public`. Development may use `716314628ebb` without investigations or `bad661726a74` with investigations. Test provisioning requires the latter. Investigation rows are excluded from banking comparisons and writes. On a freshly provisioned empty development database, first run `python -m alembic upgrade head` from `backend/` with its environment active. This applies the schema permanently. Test migrations use the separate test selector described above.
+Use the locked Python 3.12 environment and the local database settings above. Both URLs must specify `127.0.0.1:5432`, database `disputeiq` and no query parameters. The loader requires the ten banking tables in `public`. Development may use `716314628ebb` without investigations or `bad661726a74` with investigations. Revision `e493a27b19df` includes policy storage and is required for test provisioning. Investigation and policy rows are excluded from banking comparisons and writes. On a freshly provisioned empty development database, first run `python -m alembic upgrade head` from `backend/` with its environment active. This applies the schema permanently. Test migrations use the separate test selector described above.
 
 From the repository root, run the read-only checks below. On a populated baseline both should report an exact match. On an empty database the preflight reports ten empty tables and verification fails until provisioned.
 
@@ -205,6 +205,25 @@ The loader validates the full 500-case baseline from the generation command abov
 To reconstruct associations offline, call `generate_dataset(seed=42, **OPTIONS)` with `OPTIONS` from `scripts.generation.load` and the same generator version. Check the fingerprint against `BASELINE`. For each development key in `data.private`, use `data.complaints[key].customer_id` to find the persisted customer. The same key retrieves external evidence on the complaint and optional `data.policies.get(key)`. Keep private answers, partition membership and target IDs outside runtime inputs. Never pass the complete dataset to a model or banking tool. Only mapped banking fields are inserted.
 
 For the isolated loader tests, run `backend/.venv/bin/python -W error -m pytest -q -m banking backend/tests/integration/test_load.py` from the root. They require empty migrated test tables and roll back every fixture.
+
+## Local policy corpus
+
+Revision `e493a27b19df` adds policy documents, sections, citation locators and 384-dimensional child vectors. The database administrator must already have enabled pgvector. The runtime role gets SELECT only. The ingestion command uses the migrator role and one local transaction. Each source ID and version is immutable through this importer. A rerun verifies existing rows and fails on drift.
+
+Use the locked Linux x86-64 Python 3.12 environment. Place the two independently approved private PDFs under `data/policies/rbi/` at the paths specified in `backend/app/retrieval/corpus.py`. Keep the approved simulated SOP in `data/policies/internal/`. Run from the repository root.
+
+```bash
+PYTHONPATH=backend backend/.venv/bin/python -m scripts.ingestion.policies --validate
+```
+
+Validation checks the closed manifest, file digests, source boundaries and citation locators offline. A missing or changed source stops the batch. Once per installation, explicitly provision the BGE CPU weights in ignored `models/`. Only this setup step needs model-host access.
+
+```bash
+HF_HUB_DISABLE_XET=1 HF_HUB_DOWNLOAD_TIMEOUT=120 PYTHONPATH=backend backend/.venv/bin/python -m scripts.ingestion.setup_model
+PYTHONPATH=backend backend/.venv/bin/python -m scripts.ingestion.policies --encode
+```
+
+The second command checks local embeddings without database writes. After separate development migration and ingestion approval, `--apply` in place of `--encode` persists the corpus. Keep PDFs, extracted spans and database backups private. Offsets address the pinned extractor's page strings or the original Markdown. Consult the original for visual layout. Search text collapses whitespace and is unsuitable for verbatim quotation. RBI citations acknowledge the Reserve Bank of India. Attribution implies no endorsement. The DisputeIQ SOP is fictional.
 
 ## M2 investigation API
 

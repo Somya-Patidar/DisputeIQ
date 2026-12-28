@@ -1,0 +1,2 @@
+# Preserve the approved SOP bytes, including its Markdown hard line break.
+data/policies/internal/disputeiq_issuer_sop_v1_1.md -text whitespace=-blank-at-eol
