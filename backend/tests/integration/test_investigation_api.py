@@ -1,6 +1,7 @@
 """Offline backend acceptance. Only the guarded isolated DB may receive committed fixtures."""
 
 import json
+import os
 from dataclasses import replace
 from decimal import Decimal
 from unittest.mock import Mock, patch
@@ -18,8 +19,11 @@ from app.db.models import SORTED_BANKING_TABLES, Investigation, Transaction
 from app.db.session import get_engine
 from app.investigations import service
 from app.investigations.contracts import Complaint, InvestigationInput
-from app.investigations.persistence import deserialize_outcome, resolve_citation
+from app.investigations.persistence import deserialize_outcome, resolve_citation, serialize_outcome
 from app.main import app
+from app.retrieval import recommend
+from app.retrieval.corpus import SOP
+from app.retrieval.search import Parent, Retrieval
 from migrations.database import APP, MIGRATOR, guarded_connection, verify_identity
 from migrations.schema import check_test_schema
 from scripts.generation.development_input import DEVELOPMENT_BASELINE, _project, development_input
@@ -83,7 +87,7 @@ def development(snapshot, request):
 
 def empty(db):
     check_test_schema(db, downgrade=False)
-    assert db.exec_driver_sql("SELECT version_num FROM public.alembic_version").scalar_one() == "bad661726a74"
+    assert db.exec_driver_sql("SELECT version_num FROM public.alembic_version").scalar_one() == "e493a27b19df"
     for table in Base.metadata.tables.values():
         assert db.scalar(select(1).select_from(table).limit(1)) is None
 
@@ -146,8 +150,35 @@ def record(engine):
         return db.execute(select(TABLE)).mappings().one()
 
 
+@pytest.fixture(scope="module")
+def comparison():
+    if os.getenv("DISPUTEIQ_COMPARE_C1") != "1":
+        yield None
+        return
+    from evaluation.benchmarks.c1 import Comparison
+    runner = Comparison()
+    try:
+        yield runner
+    finally:
+        runner.finish()
+
+
+@pytest.fixture
+def policy_search(comparison, request):
+    if comparison and request.node.originalname in ("test_duplicate_development", "test_development_routing"):
+        return comparison
+    # Stand-in corpus for the isolated API suite. The opt-in comparison supplies
+    # a real read-only Retriever through its own pytest fixture.
+    parents = tuple(Parent(p.section_id, SOP, p.locator, "synthetic", p.locator, p.authority, ())
+                    for p in recommend.PROVISIONS.values() if p.source_id == SOP.source_id)
+    service = Mock()
+    service.search.return_value = Retrieval("rrf", (), parents, len(parents), "no_matches")
+    return service
+
+
 @pytest.fixture(autouse=True)
-def provider(runtime, development):
+def provider(runtime, development, policy_search, monkeypatch):
+    monkeypatch.setattr(recommend, "retriever", lambda engine: policy_search)
     connections = []
     event.listen(runtime, "checkout", lambda *args: connections.append("checkout"))
     event.listen(runtime, "checkin", lambda *args: connections.pop())
@@ -162,7 +193,16 @@ def provider(runtime, development):
                     "arguments": {"amount": str(development[0].complaint.receipts[0].amount)},
                 }],
             })
-        facts = json.loads(options["input"].split("\n", 1)[1])["facts"]
+        data = json.loads(options["input"].split("\n", 1)[1])
+        if "provisions" in data:
+            selection = {"action": data["action"], "finding": "F1",
+                         "citations": [k for k, v in data["provisions"].items() if v["required"]]}
+            return interactions.Interaction.model_validate({
+                "status": "completed", "steps": [{"type": "model_output", "content": [
+                    {"type": "text", "text": json.dumps(selection)},
+                ]}],
+            })
+        facts = data["facts"]
         refs = {f["kind"]: f["ref"] for f in facts}
         answer = {"claims": [{"topic": "charged_twice", "verdict": "supported",
                               "evidence": [refs["debits"], refs["reversal"], refs["balance"]]}],
@@ -176,6 +216,7 @@ def provider(runtime, development):
     sdk = Mock()
     sdk.interactions.create.side_effect = respond
     settings = LLMSettings(_env_file=None, gemini_api_key="private_key")
+    monkeypatch.setattr(recommend, "LLMSettings", lambda: settings)
     with (patch("app.llm.gemini.LLMSettings", return_value=settings),
           patch("app.llm.gemini.genai.Client", return_value=sdk)):
         yield sdk.interactions.create
@@ -200,8 +241,10 @@ def test_offline_development_case(client, runtime, development, payload, provide
         assert response.headers["location"] == "/investigations/" + view["id"]
         assert client.get(response.headers["location"]).json() == view
         graph.assert_called_once_with(case, runtime)
-    assert provider.call_count == 2
+    assert provider.call_count == 3
+    assert view["policy"]["source"] == "validated_selection"
     row = record(runtime)
+    assert row["outcome"]["version"] == "v4"
     assert row["employee_id"] == case.context.employee_id and row["effective_at"] == case.context.effective_at
     assert row["complaint"] == payload["complaint"] and row["created_at"] <= row["completed_at"]
     restored = deserialize_outcome(row["outcome"])
@@ -363,12 +406,12 @@ def test_corrupt_summary(client, runtime, payload, provider):
         db.execute(TABLE.update().where(TABLE.c.id == UUID(response.json()["id"])).values(net_deduction=0))
     response = client.get(response.headers["location"])
     assert response.status_code == 503 and "result" not in response.json()
-    assert provider.call_count == 2
+    assert provider.call_count == 3
 
 
 @pytest.mark.parametrize("development", [(f"S{i}", j) for i in range(1, 6) for j in range(16)],
                          indirect=True, ids=lambda x: f"{x[0]}-{x[1]}")
-def test_duplicate_development(client, payload, runtime, provider, development, request):
+def test_duplicate_development(client, payload, runtime, provider, development, request, comparison):
     scenario, _ = request.node.callspec.params["development"]
     case, _ = development
     price = case.complaint.receipts[0].amount
@@ -411,7 +454,13 @@ def test_duplicate_development(client, payload, runtime, provider, development, 
     assert len(sources["refund"].posting_ids) == int(scenario == "S5")
     assert len(sources["reversal"].posting_ids) == int(scenario == "S4")
     assert all(str(key) not in response.text for key in (*r.entry_ids, r.transaction_id, *r.authorization_ids))
-    assert out.metrics.tool_executions <= 6 and provider.call_count == out.metrics.logical_calls <= 2
+    assert out.metrics.tool_executions <= 6 and out.metrics.logical_calls <= 2
+    assert provider.call_count == out.metrics.logical_calls + out.policy.metrics.logical_calls <= 3
+    if comparison:
+        comparison.observe(request.node.callspec.params["development"], case, out, provider.call_args_list)
+    assert body["policy"]["action"] == "financial_review"
+    assert body["policy"]["source"] == "validated_selection"
+    assert {"2.1", "3.1", "3.2", "5.2"} <= {p["code"] for p in body["policy"]["citations"]}
 
 
 @pytest.mark.parametrize("development", [("S1", 0)], indirect=True)
@@ -429,21 +478,122 @@ def test_reject_substituted_receipt(client, payload, runtime, provider):
         db.execute(TABLE.update().where(TABLE.c.id == row["id"]).values(outcome=stored))
     result = client.get(response.headers["location"])
     assert result.status_code == 503 and "Other merchant" not in result.text
-    assert provider.call_count == 1
+    assert provider.call_count == 2
 
 
 @pytest.mark.parametrize("development", [(f"S{i}", j) for i in range(6, 9) for j in range(16)], indirect=True)
-def test_development_routing(client, payload, development, request):
+def test_development_routing(client, payload, development, request, comparison, runtime, provider):
     scenario, _ = request.node.callspec.params["development"]
     response = client.post("/investigations", json=payload)
     assert response.status_code == 201
     body = response.json()
     assert client.get(response.headers["location"]).json() == body
     assert body["routing"]["action"] == {"S6": "urgent_review", "S7": "clarify", "S8": "existing_dispute"}[scenario]
+    assert body["policy"]["action"] == body["routing"]["action"]
+    codes = {c["code"] for c in body["policy"]["citations"]}
     if scenario == "S8":
+        assert "5.1" in codes and "Avoid a second filing" in body["policy"]["next_step"]
         price = development[0].complaint.receipts[0].amount
         assert body["routing"]["dispute_statuses"] == ["UNDER_REVIEW"]
         assert Decimal(body["result"]["outstanding_excess"]) == price
         assert Decimal(body["result"]["net_deduction"]) == price * 2
     else:
         assert body["result"]["outstanding_excess"] is body["result"]["net_deduction"] is None
+        assert ("1.1" if scenario == "S6" else "2.2") in codes
+        assert body["policy"]["missing"]
+    if comparison:
+        out = deserialize_outcome(record(runtime)["outcome"])
+        comparison.observe(request.node.callspec.params["development"], development[0], out, provider.call_args_list)
+
+
+@pytest.mark.parametrize("development,version", [(("S1", 0), "v2"), (("S4", 0), "v1"), (("S8", 0), "v3")],
+                         indirect=["development"])
+def test_read_historical_without_policy_replay(client, runtime, payload, provider, policy_search, version):
+    response = client.post("/investigations", json=payload)
+    assert response.status_code == 201
+    record_v4 = record(runtime)
+    stored = record_v4["outcome"]
+    assert stored["version"] == "v4"
+    calls = provider.call_count
+    policy_search.search.reset_mock()
+    policy_search.search.side_effect = AssertionError("GET cannot retrieve")
+    assert client.get(response.headers["location"]).json() == response.json()
+    del stored["policy"]
+    stored["version"] = version
+    if version != "v3":
+        for field in ("routing", "assertion", "dispute_sources"):
+            del stored[field]
+    with runtime.begin() as db:
+        db.execute(TABLE.update().where(TABLE.c.id == record_v4["id"]).values(outcome=stored))
+    historical = client.get(response.headers["location"])
+    assert historical.status_code == 200 and historical.json()["policy"] is None
+    assert historical.json()["result"] == response.json()["result"]
+    assert historical.json()["explanation"] == response.json()["explanation"]
+    assert calls == provider.call_count
+    policy_search.search.assert_not_called()
+
+
+@pytest.mark.parametrize("development", [("S8", 0)], indirect=True)
+def test_policy_search_outage_preserves_active_dispute(client, development, payload, policy_search, provider):
+    policy_search.search.side_effect = OSError("private_key")
+    response = client.post("/investigations", json=payload)
+    assert response.status_code == 201
+    body = response.json()
+    assert body["policy"]["failure"] == "retrieval_failed"
+    assert body["policy"]["action"] == "existing_dispute"
+    assert body["policy"]["citations"] == []
+    assert body["policy"]["next_step"] == body["routing"]["instruction"]
+    assert "private_key" not in response.text
+    assert client.get(response.headers["location"]).json() == body
+    assert provider.call_count == 2
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_v4_get_independent_of_current_policy(client, runtime, payload, provider, policy_search, monkeypatch, fallback):
+    from app.retrieval import guidance, search
+
+    if fallback:
+        respond = provider.side_effect
+
+        def reject(**options):
+            if options.get("response_format", {}).get("schema", {}).get("title") == "Selection":
+                return interactions.Interaction.model_validate({
+                    "status": "completed", "steps": [{"type": "model_output", "content": [
+                        {"type": "text", "text": "{}"},
+                    ]}],
+                })
+            return respond(**options)
+
+        provider.side_effect = reject
+    response = client.post("/investigations", json=payload)
+    assert response.status_code == 201
+    assert response.json()["policy"]["failure"] == ("invalid_recommendation" if fallback else None)
+    row = record(runtime)
+    original = deserialize_outcome(row["outcome"])
+    changed = original.policy.requirements.model_copy(update={"mandatory": ("1.1",)})
+    selector = Mock(return_value=changed)
+    forbidden = Mock(side_effect=AssertionError("Historical replay called a current dependency"))
+    monkeypatch.setattr(recommend, "requirements", selector)
+    monkeypatch.setattr(guidance, "requirements", selector)
+    monkeypatch.setattr(search.Applicability, "eligible", forbidden)
+    monkeypatch.setattr(search, "local_encoder", forbidden)
+    monkeypatch.setattr(recommend, "retriever", forbidden)
+    monkeypatch.setattr(recommend, "Gemini", forbidden)
+    provider.reset_mock()
+    policy_search.search.reset_mock()
+    for error in (None, RuntimeError("current selector unavailable")):
+        selector.side_effect = error
+        assert client.get(response.headers["location"]).json() == response.json()
+        assert serialize_outcome(original) == row["outcome"]
+    selector.assert_not_called()
+    forbidden.assert_not_called()
+    provider.assert_not_called()
+    policy_search.search.assert_not_called()
+    assert record(runtime) == row
+
+    damaged = row["outcome"]
+    damaged["policy"]["recommendation"]["citations"][0]["sha256"] = "fabricated"
+    with runtime.begin() as db:
+        db.execute(TABLE.update().where(TABLE.c.id == row["id"]).values(outcome=damaged))
+    assert client.get(response.headers["location"]).status_code == 503
+    assert record(runtime)["outcome"] == damaged

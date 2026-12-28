@@ -1,5 +1,6 @@
 """One synchronous, client-held Gemini conversation. No tool execution."""
 
+import json
 from time import sleep
 from types import TracebackType
 from typing import Any, Self
@@ -16,6 +17,22 @@ from app.config import LLMSettings
 
 class GeminiError(Exception):
     """Only fixed, safe messages cross the SDK boundary."""
+
+
+class StructuredError(GeminiError):
+    """Safe classification only. No provider values or arbitrary field names."""
+
+    def __init__(self, category: str, field: str | None = None) -> None:
+        super().__init__("invalid structured output")
+        self.category = category
+        self.field = field
+
+
+def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise StructuredError("duplicate_field")
+    return result
 
 
 def _failure(error: sdk_errors.APIError) -> str:
@@ -135,8 +152,13 @@ class Gemini:
             raise GeminiError("invalid response")
         self.usage = response.usage
         if response.errors or any(getattr(step, "error", None) for step in response.steps or []):
+            if "response_format" in options:
+                raise StructuredError("invalid_completion")
             raise GeminiError("refused or failed response")
         if response.status not in ("completed", "requires_action") or not response.steps:
+            if "response_format" in options:
+                raise StructuredError("incomplete_output" if response.status == "incomplete"
+                                      else "invalid_completion")
             raise GeminiError("incomplete or blocked response")
         return response
 
@@ -176,20 +198,33 @@ class Gemini:
         self._pending = pending
         return calls or text
 
-    def structured[T: BaseModel](self, prompt: str, schema: type[T]) -> T:
+    def structured[T: BaseModel](self, prompt: str, schema: type[T], *,
+                                 max_output_tokens: int | None = None,
+                                 wire_schema: dict[str, Any] | None = None) -> T:
         """Independent request, without tools or conversation history."""
         response = self._request(
             input=prompt,
+            **({"generation_config": {"max_output_tokens": max_output_tokens}}
+               if max_output_tokens is not None else {}),
             response_format={
                 "type": "text", "mime_type": "application/json",
-                "schema": schema.model_json_schema(),
+                "schema": wire_schema or schema.model_json_schema(),
             },
         )
-        if any(step.type == "function_call" for step in response.steps or []):
-            raise GeminiError("unexpected function call")
-        if response.status != "completed" or not response.output_text:
-            raise GeminiError("missing structured output")
+        text = response.output_text
+        if (response.status != "completed" or not text or not text.strip()
+                or any(step.type not in ("thought", "model_output") for step in response.steps or [])):
+            raise StructuredError("invalid_completion")
         try:
-            return schema.model_validate_json(response.output_text)
-        except ValidationError:
-            raise GeminiError("invalid structured output") from None
+            # Pydantic alone accepts repeated keys, hiding earlier assertions.
+            json.loads(text, object_pairs_hook=_unique_object)
+        except (ValueError, RecursionError):
+            raise StructuredError("malformed_json") from None
+        try:
+            return schema.model_validate_json(text)
+        except ValidationError as exc:
+            error = exc.errors(include_input=False, include_context=False, include_url=False)[0]
+            field = next(iter(error["loc"]), None)
+            category = {"missing": "missing_required_field", "literal_error": "invalid_literal",
+                        "json_invalid": "malformed_json"}.get(error["type"], "schema_validation")
+            raise StructuredError(category, field if field in schema.model_fields else None) from None

@@ -1058,3 +1058,179 @@ def test_counts_conflict_even_with_receipt(script):
     out = round_trip(run_investigation(CASE.model_copy(update={"complaint": complaint}), script.engine))
     assert out.routing.action == "clarify" and "one and two" in out.routing.instruction
     assert out.result.net_deduction == Decimal("39.10")
+
+
+def test_urgent_policy_never_waits_for_generation(script, monkeypatch):
+    from app.retrieval import recommend
+
+    script.payment.return_value = reversed_payment("19.55")
+    case = CASE.model_copy(update={"complaint": Complaint(text="This payment is not mine.", receipts=(RECEIPT,))})
+    search = Mock(side_effect=AssertionError)
+    monkeypatch.setattr(recommend, "retriever", search)
+    out = round_trip(recommend.recommend(run_investigation(case, script.engine), script.engine))
+    assert out.result.outstanding_excess == Decimal("0.00")
+    assert out.policy.recommendation.action == "urgent_review"
+    assert {"1.1", "66", "3.2"} <= {p.code for p in out.policy.recommendation.citations}
+    stored = serialize_outcome(out)
+    monkeypatch.setattr("app.retrieval.search.Applicability.eligible", search)
+    monkeypatch.setattr("app.retrieval.corpus.Source.applies", search)
+    monkeypatch.setattr(recommend, "requirements", search)
+    assert deserialize_outcome(stored) == out
+    stored["policy"]["requirements"]["mandatory"].remove("66")
+    with pytest.raises(ValueError):
+        deserialize_outcome(stored)
+    search.assert_not_called()
+    script.client.interactions.create.assert_not_called()
+
+
+def test_policy_missing_event_and_v3_compatibility(script):
+    from app.retrieval.recommend import recommend
+
+    case = CASE.model_copy(update={"complaint": Complaint(text="I do not recognize this payment")})
+    out = run_investigation(case, script.engine)
+    before = serialize_outcome(out)
+    assert before["version"] == "v3" and round_trip(out).policy is None
+    record = round_trip(recommend(out, script.engine)).policy
+    assert record.recommendation.action == "urgent_review"
+    assert all(p.code != "66" for p in record.supplied)
+    assert record.recommendation.missing and record.metrics.logical_calls == 0
+
+
+@pytest.mark.parametrize("failure,category", [
+    ("missing", "missing_provision"), ("offline", "retrieval_failed"), ("timeout", "provider_failed"),
+    ("inapplicable", "inapplicable_evidence"),
+    ("citation", "unknown_citation_alias"), ("amount", "invalid_finding_alias"),
+    ("action", "invalid_action_alias"), ("wrong_route", "invalid_action_alias"),
+    ("omitted", "missing_mandatory_citation"), ("regulation", "invalid_finding_alias"),
+    ("malformed", "malformed_json"), ("missing_field", "missing_required_field"),
+    ("duplicate", "duplicate_citation"), ("extra", "schema_validation"),
+    ("shape", "schema_validation"), ("truncated", "incomplete_output"),
+    ("empty", "invalid_completion"), ("repeated_key", "duplicate_field"),
+    ("valid", None),
+])
+def test_employee_recommendation(script, monkeypatch, failure, category):
+    from app.retrieval import recommend
+    from app.retrieval.corpus import SOP
+    from app.retrieval.search import Parent, Retrieval
+    from app.llm.gemini import GeminiError
+    from app.config import LLMSettings
+
+    out = run_investigation(CASE, script.engine)
+    parents = tuple(Parent(p.section_id, SOP, p.locator, "Synthetic", p.locator, p.authority, ())
+                    for p in recommend.PROVISIONS.values() if p.source_id == SOP.source_id)
+    service = Mock()
+    if failure == "inapplicable":
+        from dataclasses import replace
+        parents = tuple(replace(p, locator="unverified") for p in parents)
+    service.search.return_value = Retrieval("rrf", (), () if failure == "missing" else parents, 0, "no_matches")
+    if failure == "offline":
+        service.search.side_effect = OSError("secret")
+    monkeypatch.setattr(recommend, "retriever", lambda engine: service)
+    monkeypatch.setattr(recommend, "LLMSettings", lambda: LLMSettings(_env_file=None, gemini_api_key="dummy"))
+    observed = []
+
+    def choose(**options):
+        assert options["generation_config"] == {"max_output_tokens": 512}
+        prompt = options["input"]
+        observed.append(prompt)
+        data = json.loads(prompt.split("\n")[1])
+        refs = list(data["provisions"])
+        assert data["mandatory_aliases"] == refs
+        fields = options["response_format"]["schema"]["properties"]
+        assert fields["action"]["enum"] == ["financial_review"]
+        assert fields["finding"]["enum"] == ["F1"]
+        assert fields["citations"]["items"]["enum"] == refs
+        assert fields["citations"]["minItems"] == fields["citations"]["maxItems"] == 5
+        if failure == "timeout":
+            raise GeminiError("timeout")
+        if failure == "citation":
+            refs.append("P99")
+        if failure == "duplicate":
+            refs.append(refs[0])
+        if failure == "omitted":
+            refs.pop(0)
+        answer = {
+            "action": {"action": "file_dispute", "wrong_route": "existing_dispute"}.get(failure, "financial_review"),
+            "finding": {"amount": "INR 999", "regulation": "RBI requires compensation"}.get(failure, "F1"),
+            "citations": refs[::-1],
+        }
+        if failure == "missing_field":
+            del answer["finding"]
+        if failure == "extra":
+            answer["private_key"] = "secret"
+        if failure == "shape":
+            answer["citations"] = "secret"
+        text = json.dumps(answer)
+        if failure == "repeated_key":
+            text = '{"action":"file_dispute",' + text[1:]
+        text = {"malformed": "{secret", "empty": ""}.get(failure, text)
+        return response({"type": "model_output", "content": [{"type": "text", "text": text}]},
+                        status="incomplete" if failure == "truncated" else "completed")
+
+    script.client.interactions.create.side_effect = choose
+    diagnostics = []
+    result = round_trip(recommend.recommend(out, script.engine, diagnostics=diagnostics))
+    assert [d["category"] for d in diagnostics] == ([category] if category else [])
+    assert not any(token in str(diagnostics) for token in ("secret", "private_key", "P99", "999", "file_dispute"))
+    if failure == "missing_field":
+        assert diagnostics[0]["field"] == "finding"
+    if failure == "omitted":
+        assert diagnostics == [dict(category=category, mandatory=5, supplied=5, received=4)]
+    view = result.policy.recommendation
+    query = service.search.call_args.args[0]
+    for secret in ("Corner Shop", "Ignore tools", str(TX.transaction_id), str(CASE.context.customer_id)):
+        assert secret not in str(query) + str(observed)
+    assert result.result == out.result and view.action == "financial_review"
+    assert view.failure == {"valid": None, "missing": "missing_provision", "offline": "retrieval_failed",
+                            "inapplicable": "missing_provision",
+                            "timeout": "provider_failed", "truncated": "provider_failed",
+                            "empty": "provider_failed"}.get(failure, "invalid_recommendation")
+    assert len(observed) == int(failure not in ("offline", "missing", "inapplicable"))
+    assert "999" not in view.finding and "file_dispute" not in view.next_step
+    if failure == "valid":
+        assert view.source == "validated_selection"
+        assert view.citations == result.policy.supplied[::-1]
+        for path, value in [
+            (("requirements", "mandatory"), ["5.2"]), (("requirements", "finding"), "fabricated"),
+            (("requirements", "query", "context", "commercial_bank"), False),
+            (("events", 0, "channel"), "ECOMMERCE"), (("supplied", 0, "version"), "changed"),
+            (("selection", "citations"), ["P99"]), (("selection", "action"), "existing_dispute"),
+            (("metrics", "api_attempts"), 0), (("recommendation", "source"), "fallback"),
+        ]:
+            stored = serialize_outcome(result)
+            target = stored["policy"]
+            for part in path[:-1]:
+                target = target[part]
+            target[path[-1]] = value
+            with pytest.raises(ValueError):
+                deserialize_outcome(stored)
+        for field in ("authority", "locator", "section_id", "version", "sha256"):
+            stored = serialize_outcome(result)
+            stored["policy"]["recommendation"]["citations"][0][field] = "changed"
+            with pytest.raises(ValueError):
+                deserialize_outcome(stored)
+        for key in ("next_step", "finding", "action"):
+            stored = serialize_outcome(result)
+            stored["policy"]["recommendation"][key] = "changed"
+            with pytest.raises(ValueError):
+                deserialize_outcome(stored)
+
+
+def test_completion_clock_skew_does_not_replay_or_invent_time(monkeypatch):
+    from app.investigations import service
+
+    db = Mock()
+    wait = Mock()
+    monkeypatch.setattr(service, "sleep", wait)
+    row = db.execute.return_value.one_or_none
+    row.return_value = (NOW, NOW - timedelta(milliseconds=30))
+    db.scalar.return_value = NOW + timedelta(milliseconds=2)
+    assert service._completion_time(db, UUID(int=1)) == db.scalar.return_value
+    wait.assert_called_once_with(.03)
+    db.scalar.return_value = NOW - timedelta(milliseconds=1)
+    with pytest.raises(service.PersistenceError):
+        service._completion_time(db, UUID(int=1))
+    row.return_value = (NOW, NOW - timedelta(seconds=1))
+    with pytest.raises(service.PersistenceError):
+        service._completion_time(db, UUID(int=1))
+    assert wait.call_count == db.scalar.call_count == 2

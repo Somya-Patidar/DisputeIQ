@@ -54,6 +54,9 @@ uploads/
 /data/synthetic/**
 /evaluation/results/**
 !/data/policies/README.md
+!/data/policies/internal/
+/data/policies/internal/*
+!/data/policies/internal/disputeiq_issuer_sop_v1_1.md
 !/data/synthetic/README.md
 !/evaluation/results/README.md
 

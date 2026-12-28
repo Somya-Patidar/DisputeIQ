@@ -125,7 +125,7 @@ python -m alembic -x target=test check
 python -W error -m pytest -q -m banking
 ```
 
-Expect `bad661726a74 (head)`. The tests require empty tables and exclusive use of the test database. Most fixtures roll back. To exercise a real runtime insert across two separate logins, the ORM permission test commits one synthetic customer with a fresh UUID, rolls back the investigation rows and removes only its own customer in cleanup. The API acceptance tests also commit a development-only fixture and investigations across real connections and remove their fixture records on exit. Inspect the test database if the process is interrupted. Pytest never runs migrations.
+Expect `e493a27b19df (head)`. The tests require empty tables and exclusive use of the test database. Most fixtures roll back. To exercise a real runtime insert across two separate logins, the ORM permission test commits one synthetic customer with a fresh UUID, rolls back the investigation rows and removes only its own customer in cleanup. The API acceptance tests also commit a development-only fixture and investigations across real connections and remove their fixture records on exit. Inspect the test database if the process is interrupted. Pytest never runs migrations.
 
 For a separate **destructive round-trip** on the empty, dedicated test database only, stop other test runs and verify the schema and data first. The online CLI downgrade locks and checks every application table at the installed revision for rows. Use `python -m alembic -x target=test downgrade 716314628ebb` to roll back just the investigation table. At base, check that only the empty Alembic tracking table remains and pgvector is still installed before reapplying.
 
@@ -180,7 +180,7 @@ DISPUTEIQ_TEST_CASES_PER_SCENARIO=20 backend/.venv/bin/python -W error -m pytest
 
 ### Populate and verify local development banking data
 
-Use the locked Python 3.12 environment and the local database settings above. Both URLs must specify `127.0.0.1:5432`, database `disputeiq` and no query parameters. The loader requires the ten banking tables in `public`. Development may use `716314628ebb` without investigations or `bad661726a74` with investigations. Test provisioning requires the latter. Investigation rows are excluded from banking comparisons and writes. On a freshly provisioned empty development database, first run `python -m alembic upgrade head` from `backend/` with its environment active. This applies the schema permanently. Test migrations use the separate test selector described above.
+Use the locked Python 3.12 environment and the local database settings above. Both URLs must specify `127.0.0.1:5432`, database `disputeiq` and no query parameters. The loader requires the ten banking tables in `public`. Development may use `716314628ebb` without investigations or `bad661726a74` with investigations. Revision `e493a27b19df` includes policy storage and is required for test provisioning. Investigation and policy rows are excluded from banking comparisons and writes. On a freshly provisioned empty development database, first run `python -m alembic upgrade head` from `backend/` with its environment active. This applies the schema permanently. Test migrations use the separate test selector described above.
 
 From the repository root, run the read-only checks below. On a populated baseline both should report an exact match. On an empty database the preflight reports ten empty tables and verification fails until provisioned.
 
@@ -206,6 +206,44 @@ To reconstruct associations offline, call `generate_dataset(seed=42, **OPTIONS)`
 
 For the isolated loader tests, run `backend/.venv/bin/python -W error -m pytest -q -m banking backend/tests/integration/test_load.py` from the root. They require empty migrated test tables and roll back every fixture.
 
+## Local policy corpus
+
+Revision `e493a27b19df` adds policy documents, sections, citation locators and 384-dimensional child vectors. The database administrator must already have enabled pgvector. The runtime role gets SELECT only. The ingestion command uses the migrator role and one local transaction. Each source ID and version is immutable through this importer. A rerun verifies existing rows and fails on drift.
+
+Use the locked Linux x86-64 Python 3.12 environment. Place the two independently approved private PDFs under `data/policies/rbi/` at the paths specified in `backend/app/retrieval/corpus.py`. Keep the approved simulated SOP in `data/policies/internal/`. Run from the repository root.
+
+```bash
+PYTHONPATH=backend backend/.venv/bin/python -m scripts.ingestion.policies --validate
+```
+
+Validation checks the closed manifest, file digests, source boundaries and citation locators offline. A missing or changed source stops the batch. Once per installation, explicitly provision the BGE CPU weights in ignored `models/`. Only this setup step needs model-host access.
+
+```bash
+HF_HUB_DISABLE_XET=1 HF_HUB_DOWNLOAD_TIMEOUT=120 PYTHONPATH=backend backend/.venv/bin/python -m scripts.ingestion.setup_model
+PYTHONPATH=backend backend/.venv/bin/python -m scripts.ingestion.policies --encode
+```
+
+The second command checks local embeddings without database writes. After separate development migration and ingestion approval, `--apply` in place of `--encode` persists the corpus. Keep PDFs, extracted spans and database backups private. Offsets address the pinned extractor's page strings or the original Markdown. Consult the original for visual layout. Search text collapses whitespace and is unsuitable for verbatim quotation. RBI citations acknowledge the Reserve Bank of India. Attribution implies no endorsement. The DisputeIQ SOP is fictional.
+
+## Local retrieval and frozen development evaluation
+
+`backend/app/retrieval/search.py` exposes `Retriever(engine).search(Query(...), method)`. Supply verified purchase scope and timestamps through `Applicability`. Use the restricted runtime engine. Event rules require a dated event, while the procedure uses the review instant. The reviewed snapshot caps both. The commercial-bank provision additionally requires confirmed institution type. Retrieval returns candidate passages for review. Scores alone cannot establish answerability.
+
+Methods are `metadata` (ascending stable parent ID), `bm25`, `dense` and `rrf`. Lexical and dense lists each admit ten children. Ties use ascending child ID. RRF adds reciprocal ranks with constant 60 per child. A parent's strongest child determines its position among up to five parents. Each result includes the complete normalized section, attribution, locator, source offsets and matched child ranks. Consult original spans for quotations.
+
+The 40 independently reviewed questions in `evaluation/benchmarks/policy_reviewed.csv` are pinned by SHA-256. The full required and supporting IDs are space-separated. Readable labels use C for circular paragraphs, A for Annex General Instructions, Cards for the shared purchase rows, D for Chapter IV D and decimal numbers for SOP headings. Scope identifies the SOP preamble. Only required IDs count for recall. Unsupported questions are reported separately, including whether any candidates were returned.
+
+With the approved development corpus installed and the pinned CPU model provisioned, run from the repository root using the read-only runtime role. The local JSON contains IDs, ranks, counts and timings. Keep results out of version control.
+
+```bash
+mkdir -p evaluation/results
+PYTHONPATH=backend HF_HUB_OFFLINE=1 backend/.venv/bin/python -W error -m evaluation.benchmarks.policy > evaluation/results/policy_m42_rerun.json
+```
+
+The harness verifies the reviewed digest before ranking. Each method runs in a fresh process. First load includes local encoder initialization where applicable and the first search. Three full passes after warm-up supply median and nearest-rank P95 latency over all 40 questions. Only the 34 answerable questions enter macro parent Recall@1/3/5, MRR@5 and complete required coverage@5. Multi-section and mixed-authority subsets have six and three questions respectively. Full and returned context estimates count BGE WordPieces for normalized sections with attribution and locators. Generation budgets and answer quality remain untested.
+
+In the original untuned development run, the top five parents contained every required provision for 8/34 questions with metadata, 30/34 with BM25, 30/34 with dense retrieval and 31/34 with RRF. On the six multi-section questions, the corresponding counts were 1, 4, 2 and 3. All four methods returned candidates for five of the six unsupported questions. This small benchmark measures retrieval coverage only. It does not establish reliable abstention or a general advantage for hybrid retrieval.
+
 ## M2 investigation API
 
 Use only the local synthetic environment. A fixed simulated employee can access the development customers at the approved banking cutoff of 2026-01-10 12:30 UTC. There is no employee login. Keep the server on loopback.
@@ -216,11 +254,40 @@ Use only the local synthetic environment. A fixed simulated employee can access 
 | `POST /investigations` | Accepts only `customer_id` and `complaint`. Commits a running row, executes the graph once and saves the terminal state. |
 | `GET /investigations/{id}` | Reads the saved employee-scoped view without running the graph. |
 
-A normal POST **writes to the configured database and can call Gemini** when a key is configured. Use the restricted runtime login at revision `bad661726a74`. Each POST creates a new case. Read the returned `Location` to check state instead of repeating a submission. A 201 response can include a controlled fallback or an indeterminate finding. Execution completion leaves the complaint unresolved. Monetary strings preserve exact INR amounts and JSON null means unknown.
+A normal POST **writes to the configured database and can call Gemini** when a key is configured. Use the restricted runtime login at revision `e493a27b19df`. Each POST creates a new case. Read the returned `Location` to check state instead of repeating a submission. A 201 response can include a controlled fallback or an indeterminate finding. Execution completion leaves the complaint unresolved. Monetary strings preserve exact INR amounts and JSON null means unknown.
 
 The complaint accepts an optional `payment_recognition` value of `recognized`, `unrecognized` or `unsure`. New completed investigations include `routing.action`, an employee instruction and the statuses of relevant duplicate disputes. Historical V1 and V2 investigations return `routing: null`. Financial balances remain in `result`.
 
 Invalid requests return 422 and missing or inaccessible records return 404. A persisted execution failure returns 500 with a case ID and controlled failure code. Storage failures return 503. If an ID is available, check it with GET. An interrupted write can leave a running case that needs manual review.
+
+### Policy guidance for duplicate deductions
+
+New V4 responses include `policy` with the verified or provisional finding, employee instruction, missing evidence, limitations, source, failure state and citations. Each citation includes a local guidance summary, authority, version, locator, stable section ID and source SHA-256. Guidance summaries are paraphrases. V1–V3 return `policy: null`. GET uses the stored decision and requires no encoder, policy lookup or Gemini call.
+
+For verified payments the service constructs a query from controlled findings and checks the event and review dates. It combines hybrid candidates with mandatory provisions, restricting the model projection to relevant simulated procedure passages. One additional structured Gemini call can prioritize supported reasons and select optional references. Server code controls financial values and actions. The policy request has a 512-output-token cap and no retries. A denial bypasses model calls and search for policy passages. Pinned intake safeguards remain available without a verified event. Missing evidence and failures preserve the financial findings and routing. No filing, regulatory award or other sensitive action is executed.
+
+For the opt-in comparison, provision the local CPU model, approved development policies and an empty migrated test database. The following uses mocked Gemini and reads the development corpus through the restricted role. All API writes use isolated test fixtures.
+
+```bash
+DISPUTEIQ_COMPARE_C1=1 HF_HUB_OFFLINE=1 backend/.venv/bin/python -W error -m pytest -q -s -m banking \
+  backend/tests/integration/test_investigation_api.py -k 'duplicate_development or development_routing'
+```
+
+The run writes local measurements and six private synthetic smoke inputs under ignored `evaluation/results/`. Keep them local. The comparison uses a separate C1 checklist and excludes cases without trusted payment context from the ranking denominator. Repeated fixture shapes limit generalization. A successful mock cannot verify real model quality.
+
+Of the 128 C1 cases, 96 had trusted payment context across six normalized questions. Hybrid retrieval alone covered every required provision in 16/96 cases. Both mandatory-only evidence and hybrid retrieval with mandatory provisions covered 96/96. Incremental semantic benefit remains unproven.
+
+The V4 reader checks the original evidence, applicability, source identities, model selection and rendering against a frozen contract. The model orders reasons by returning the exact route, finding alias `F1` and unique citation aliases. The request restricts these choices to the current case. The application checks mandatory coverage independently and rejects unsupported choices. The CLI reports fixed rejection categories, known field names and counts. Rejected model text stays out of reports and saved outcomes.
+
+From the repository root, run the six pinned cases with mocked SDK transport, a dummy credential, read-only development access and the pinned local model.
+
+```bash
+PYTHONPATH=backend HF_HUB_OFFLINE=1 GEMINI_API_KEY=offline-dummy backend/.venv/bin/python -W error -m scripts.policy_smoke --offline-sdk
+```
+
+Add `--duplicate` for the confirmed duplicate or `--policy-only` to mock planning and assessment, check the scoped banking findings and exercise just the policy request. With neither mode nor scope specified, the CLI only checks inputs and configuration.
+
+Only after separate authorization, use the configured credential and default Gemini model, omit the dummy override and replace `--offline-sdk` with `--live`. The physical ceilings are one request with `--policy-only`, three with `--duplicate` and eleven for all six cases. Retries are disabled and unexpected results stop the run.
 
 ### Offline example with the approved development receipt
 
@@ -326,7 +393,7 @@ flowchart TD
 
 The investigation service coordinates evidence gathering and persistence. A bounded LangGraph agent selects evidence requests. Python rules will determine eligibility, and authorized handlers will recheck approvals before executing simulated actions.
 
-M2 uses the Gemini SDK directly. Groq integration and a shared provider interface are deferred until M7, subject to reliability and quota needs. Hybrid retrieval is planned using pypdf, local BGE embeddings, pgvector, BM25 and reciprocal rank fusion.
+M2 uses the Gemini SDK directly. Groq integration and a shared provider interface are deferred until M7, subject to reliability and quota needs. The standalone policy evaluator compares metadata, BM25, local BGE with pgvector and reciprocal rank fusion. C1 uses hybrid retrieval with mandatory provisions and deterministic controls.
 
 ### Roadmap and evaluation
 
