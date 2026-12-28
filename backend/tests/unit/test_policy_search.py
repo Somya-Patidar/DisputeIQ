@@ -182,3 +182,26 @@ def test_authority_and_optional_evidence(monkeypatch):
     row, = run["queries"]
     assert row["first_relevant_rank"] == 2 and row["missing_ids"] == ["b"]
     assert row["recall@5"] == .5
+
+
+def test_mandatory_union_respects_authority_and_rank():
+    from app.retrieval.guidance import PROVISIONS, Requirements, merge
+
+    def provision(code):
+        p = PROVISIONS[code]
+        return Parent(p.section_id, CONDUCT if code == "66" else SOP, "", "sample", p.locator, p.authority, ())
+
+    codes = ("1.1", "2.1", "3.1", "3.2", "5.1", "5.2", "66")
+    req = Requirements(query=Query(question="Card", context=CTX), mandatory=codes,
+                       missing=(), finding="example", next_step="review")
+    parents = tuple(provision(k) for k in (*codes, "1.2"))
+    ranked = tuple(search.Result(parents[i], .1, ()) for i in (3, 7, 1, 2, 4))
+    result = search.Retrieval("rrf", ranked, parents, 8, "candidates")
+    ids, items = merge(req, result)
+    assert len(set(items)) == len(items) == 8
+    assert ids == tuple(item.section_id for item in items[:5])
+    assert items[-1].authority == "Reserve Bank of India"
+    for change in ({"event_at": None}, {"commercial_bank": False}, {"network": None}):
+        context = CTX.model_copy(update=change)
+        with pytest.raises(ValueError, match="Missing mandatory"):
+            merge(req.model_copy(update={"query": Query(question="Card", context=context)}), result)
