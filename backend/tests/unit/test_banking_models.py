@@ -49,8 +49,8 @@ COLUMNS = {
 
 def test_application_registration() -> None:
     configure_mappers()
-    # Complete application schema for revision bad661726a74.
-    assert set(Base.metadata.tables) == set(COLUMNS) | {"investigations"}
+    # Complete application schema for revision e493a27b19df.
+    assert set(Base.metadata.tables) == set(COLUMNS) | {"investigations", "policy_documents", "policy_sections", "policy_citations", "policy_chunks"}
     assert {mapper.class_ for mapper in Base.registry.mappers} == {
         getattr(models, name) for name in models.__all__
     }
@@ -111,7 +111,7 @@ from scripts.generation.dataset import generate_dataset
 from scripts.generation.validate import fingerprint, validate
 
 expected = set(sys.argv[1:])
-assert set(Base.metadata.tables) == expected | {"investigations", extra.name}
+assert set(Base.metadata.tables) == expected | {"investigations", "policy_documents", "policy_sections", "policy_citations", "policy_chunks", extra.name}
 data = generate_dataset(seed=42, reference_time=load.CUTOFF, cases_per_scenario=1,
                         development_only=True)
 assert set(data.banking) == expected

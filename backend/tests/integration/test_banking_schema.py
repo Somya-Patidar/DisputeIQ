@@ -17,7 +17,7 @@ from migrations.database import APP, MIGRATOR, DatabaseGuardError, guarded_conne
 
 pytestmark = [pytest.mark.integration, pytest.mark.banking]
 TABLES = models.BANKING_TABLES
-REVISION = "bad661726a74"
+REVISION = "e493a27b19df"
 
 
 @contextmanager

@@ -17,7 +17,7 @@ from migrations.schema import check_test_schema
 
 def test_investigation_mapping() -> None:
     table = Investigation.__table__
-    assert len(Base.metadata.tables) == 11
+    assert len(Base.metadata.tables) == 15
     assert Base.metadata.tables["investigations"] is table
     assert Investigation not in BANKING_MODELS
     assert table.name not in BANKING_TABLES and table not in SORTED_BANKING_TABLES
@@ -45,11 +45,13 @@ def test_investigation_mapping() -> None:
 
 def test_revision_chain() -> None:
     scripts = ScriptDirectory(str(Path(__file__).resolve().parents[2] / "migrations"))
-    assert scripts.get_heads() == ["bad661726a74"]
+    assert scripts.get_heads() == ["e493a27b19df"]
+    assert scripts.get_revision("e493a27b19df").down_revision == "bad661726a74"
     assert scripts.get_revision("bad661726a74").down_revision == "716314628ebb"
 
 
 @pytest.mark.parametrize("revision, extra", [
+    ("e493a27b19df", {"investigations", "policy_documents", "policy_sections", "policy_citations", "policy_chunks"}),
     (None, set()), ("716314628ebb", set()), ("bad661726a74", {"investigations"}),
 ])
 def test_installed_schema_guard(revision: str | None, extra: set[str]) -> None:
@@ -74,7 +76,7 @@ def test_installed_schema_guard(revision: str | None, extra: set[str]) -> None:
 def test_refuse_schema_drift(change: str, downgrade: bool) -> None:
     db = Mock()
     owners = dict.fromkeys([*Base.metadata.tables, "alembic_version"], MIGRATOR)
-    revisions = ["bad661726a74"]
+    revisions = ["e493a27b19df"]
     if change == "extra":
         owners["extra_table"] = MIGRATOR
     elif change == "missing":

@@ -83,7 +83,7 @@ def development(snapshot, request):
 
 def empty(db):
     check_test_schema(db, downgrade=False)
-    assert db.exec_driver_sql("SELECT version_num FROM public.alembic_version").scalar_one() == "bad661726a74"
+    assert db.exec_driver_sql("SELECT version_num FROM public.alembic_version").scalar_one() == "e493a27b19df"
     for table in Base.metadata.tables.values():
         assert db.scalar(select(1).select_from(table).limit(1)) is None
 

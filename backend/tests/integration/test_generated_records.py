@@ -32,7 +32,7 @@ def test_generated_rows_round_trip_in_savepoint() -> None:
     returns = refunds.generate_group(seed=42, reference_time=cutoff)
     with guarded_connection(MIGRATOR, test=True) as connection:
         revision = connection.scalars(text("SELECT version_num FROM public.alembic_version"))
-        assert revision.all() == ["bad661726a74"]
+        assert revision.all() == ["e493a27b19df"]
         all_counts = {
             name: select(func.count()).select_from(table)
             for name, table in Base.metadata.tables.items()

@@ -8,6 +8,7 @@ from .disputes import Dispute
 from .investigations import Investigation
 from .master import Card, Customer, Merchant
 from .payments import Authorization, ClearingRecord, Transaction
+from .policies import PolicyChunk, PolicyCitation, PolicyDocument, PolicySection
 from .reconciliation import LedgerEntry, Refund, Reversal
 
 # Preserve the original registration order used by the generator's shuffle stream.
@@ -20,6 +21,7 @@ BANKING_TABLES = MappingProxyType({model.__tablename__: model.__table__ for mode
 SORTED_BANKING_TABLES = tuple(sort_tables(sorted(BANKING_TABLES.values(), key=lambda t: t.name)))
 
 __all__ = [
+    "PolicyChunk", "PolicyCitation", "PolicyDocument", "PolicySection",
     "Authorization",
     "Card",
     "ClearingRecord",

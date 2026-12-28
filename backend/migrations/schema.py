@@ -9,6 +9,8 @@ from migrations.database import MIGRATOR
 
 BANKING_REVISION = "716314628ebb"
 INVESTIGATION_REVISION = "bad661726a74"
+POLICY_REVISION = "e493a27b19df"
+POLICY_TABLES = {"policy_documents", "policy_sections", "policy_chunks", "policy_citations"}
 
 
 def check_test_schema(connection: Connection, *, downgrade: bool) -> None:
@@ -26,6 +28,7 @@ def check_test_schema(connection: Connection, *, downgrade: bool) -> None:
     expected = {
         (): set(),
         (BANKING_REVISION,): set(BANKING_TABLES),
+        (POLICY_REVISION,): set(BANKING_TABLES) | {"investigations"} | POLICY_TABLES,
         (INVESTIGATION_REVISION,): set(BANKING_TABLES) | {"investigations"},
     }.get(revisions)
     if expected is None or set(owners) != expected | {"alembic_version"}:

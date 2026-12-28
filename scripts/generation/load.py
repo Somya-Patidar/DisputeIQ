@@ -11,7 +11,7 @@ from sqlalchemy.pool import NullPool
 from app.config import Settings
 from app.db.models import SORTED_BANKING_TABLES
 from migrations.database import APP, MIGRATOR, DatabaseGuardError, MigrationSettings, verify_identity
-from migrations.schema import BANKING_REVISION, INVESTIGATION_REVISION
+from migrations.schema import BANKING_REVISION, INVESTIGATION_REVISION, POLICY_REVISION, POLICY_TABLES
 
 from .dataset import Dataset, generate_dataset
 from .validate import fingerprint, validate
@@ -88,10 +88,14 @@ def _guard(db: Connection, role: str, *, test: bool) -> None:
         raise DatabaseGuardError("Missing banking schema or unexpected owner.")
     if role == MIGRATOR:
         # Development may still be on the banking revision until its separate upgrade.
-        expected = INVESTIGATION_REVISION if test or "investigations" in owners else BANKING_REVISION
+        expected = INVESTIGATION_REVISION if "investigations" in owners else BANKING_REVISION
+        if test or POLICY_TABLES.intersection(owners):
+            expected = POLICY_REVISION
+            if any(owners.get(name) != MIGRATOR for name in POLICY_TABLES):
+                raise DatabaseGuardError("Missing policy tables or unexpected owner.")
         if db.exec_driver_sql("SELECT version_num FROM public.alembic_version").scalars().all() != [expected]:
             raise DatabaseGuardError("Expected revision " + expected)
-        if expected == INVESTIGATION_REVISION and owners.get("investigations") != MIGRATOR:
+        if expected != BANKING_REVISION and owners.get("investigations") != MIGRATOR:
             raise DatabaseGuardError("Missing investigations table or unexpected owner.")
     if db.scalar(text("""
         SELECT has_schema_privilege('disputeiq_app', 'public', 'CREATE')

@@ -54,7 +54,7 @@ def _empty(db: Connection) -> None:
 def _round_trip(case: InvestigationInput, out: InvestigationOutcome) -> InvestigationOutcome:
     # The graph's connection and fixtures are gone. Use a new rollback-only transaction.
     with guarded_connection(MIGRATOR, test=True) as db:
-        assert db.exec_driver_sql("SELECT version_num FROM public.alembic_version").scalar_one() == "bad661726a74"
+        assert db.exec_driver_sql("SELECT version_num FROM public.alembic_version").scalar_one() == "e493a27b19df"
         _empty(db)
         db.execute(Customer.__table__.insert().values(
             customer_id=case.context.customer_id, full_name="Synthetic Customer", created_at=START,
@@ -104,7 +104,7 @@ def test_populated_graph(mode: str) -> None:
         conn.exec_driver_sql("SET TRANSACTION READ WRITE")
         verify_identity(conn, MIGRATOR, test=True)
         revision = conn.exec_driver_sql("SELECT version_num FROM public.alembic_version")
-        assert revision.scalar_one() == "bad661726a74"
+        assert revision.scalar_one() == "e493a27b19df"
         _empty(conn)
         conn.exec_driver_sql("SAVEPOINT fixtures")
         for bank in (owner, other):
