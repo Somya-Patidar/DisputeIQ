@@ -2,13 +2,13 @@
 
 DisputeIQ is a simulated tool for issuing-bank employees investigating domestic Indian Visa debit card purchases at points of sale and online.
 
-**M0 and M1 complete.** The frontend and backend run independently. The M2 investigation backend is available. Dashboard integration is pending.
+**M4 complete.** The employee workspace supports complaint intake and basic results for duplicate deductions. Failed payment and missing refund workflows are pending.
 
 ## What works today
 
 | Component | Implemented and verified |
 | --- | --- |
-| Frontend | A responsive React and TypeScript shell built with Vite, Tailwind CSS and shadcn/ui. It makes no backend requests. |
+| Frontend | A responsive React and TypeScript workspace for customer selection, C1 submission and saved results. UI.1 browser verification used mocked API responses. |
 | Backend | FastAPI lists customers, runs and persists investigations, and reloads saved results. `GET /health` remains independent of database and provider configuration. |
 | Database | SQLAlchemy and Psycopg 3 provide pooled PostgreSQL connections. Opt-in tests verify the development database, application role, pgvector and connection release. |
 | Banking models | Ten SQLAlchemy mappings and an initial Alembic migration. PostgreSQL constraints, runtime permissions and a migration round-trip were verified on `disputeiq_test`. A separate investigation mapping and migration were verified on `disputeiq_test` at `bad661726a74`. |
@@ -44,9 +44,13 @@ npm ci
 npm run dev -- --host 127.0.0.1 --port 5173 --strictPort
 ```
 
-Open [http://127.0.0.1:5173](http://127.0.0.1:5173). Expect **DisputeIQ** and **Banking Dispute Investigation** in a responsive card. The shell runs independently of the backend and requires no credentials. Press Ctrl+C to stop Vite.
+Open [DisputeIQ](http://127.0.0.1:5173). Vite proxies `/api` to the loopback backend on port 8000 and strips that prefix. To use another local backend, set `DISPUTEIQ_API_TARGET` in the frontend shell before starting Vite. A production host must provide equivalent routing. Keep credentials on the server. Press Ctrl+C to stop Vite.
 
-From `frontend/`, run `npm run typecheck`, `npm run lint` and `npm run build` to check TypeScript, lint the source and generate a production build in `dist/`.
+Customer selection loads one page at a time and requires the configured backend. Enter the complaint and leave payment recognition unspecified unless the customer supplied it. Add up to two receipts if available. Use INR and India time at or before 10 January 2026, 6:00 PM IST. For two orders the investigation supports the same merchant and amount with distinct references. Missing evidence can lead to clarification.
+
+**Run investigation creates a saved record and can call Gemini.** Open investigation accepts a UUID. A saved link uses `/#/investigations/<uuid>`. Reopening or refreshing reads the saved status. If submission is uncertain, check the returned ID before considering a new submission. A completed execution can leave a complaint unresolved.
+
+From `frontend/`, run `npm run typecheck`, `npm run lint`, `npm run build` and `node --test tests/*.test.mjs` with Node 24. The Node tests mock fetch and require no database or provider credentials.
 
 ## Database setup for integration tests
 
@@ -397,7 +401,7 @@ M2 uses the Gemini SDK directly. Groq integration and a shared provider interfac
 
 ### Roadmap and evaluation
 
-M1 provides linked synthetic banking records. M2 will connect the dashboard and backend for one end-to-end investigation. M3–M6 will extend scenario coverage, policy retrieval and approval handling. M7 and M8 will focus on reliability, evaluation and a reproducible demo.
+M1 provides linked synthetic banking records. M2–M4 provide the investigation API, duplicate-deduction workflow and policy guidance. End-to-end React acceptance against a configured backend remains pending. M5 and M6 cover approvals and expanded workflows. M7 and M8 will focus on reliability, evaluation and a reproducible demo.
 
 The evaluation plan covers 25 scenarios plus safety and fallback cases. Planned measures include task success, retrieval Recall@5 and MRR, and counts of unsafe or duplicate writes.
 
