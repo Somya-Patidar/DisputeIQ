@@ -1,6 +1,7 @@
-"""Offline M2 acceptance. Only the guarded isolated DB may receive committed fixtures."""
+"""Offline backend acceptance. Only the guarded isolated DB may receive committed fixtures."""
 
 import json
+from dataclasses import replace
 from decimal import Decimal
 from unittest.mock import Mock, patch
 from uuid import UUID, uuid4
@@ -16,12 +17,16 @@ from app.db.base import Base
 from app.db.models import SORTED_BANKING_TABLES, Investigation, Transaction
 from app.db.session import get_engine
 from app.investigations import service
-from app.investigations.persistence import deserialize_outcome
+from app.investigations.contracts import Complaint, InvestigationInput
+from app.investigations.persistence import deserialize_outcome, resolve_citation
 from app.main import app
 from migrations.database import APP, MIGRATOR, guarded_connection, verify_identity
 from migrations.schema import check_test_schema
-from scripts.generation.development_input import DEVELOPMENT_BASELINE, development_input
-from scripts.generation.dataset import generate_dataset
+from scripts.generation.development_input import DEVELOPMENT_BASELINE, _project, development_input
+from scripts.generation.common import Receipt as GeneratedReceipt
+from scripts.generation.dataset import Observation, generate_dataset
+from app.investigations.contracts import EMPLOYEE_ID, InvestigationContext
+from app.agent.graph import M2_SNAPSHOT
 from scripts.generation.load import OPTIONS
 from scripts.generation.validate import fingerprint
 
@@ -30,21 +35,49 @@ TABLE = Investigation.__table__
 
 
 @pytest.fixture(scope="module")
-def development():
-    case = development_input(development_only=True)
+def snapshot():
     data = generate_dataset(seed=42, development_only=True, **OPTIONS)
     assert fingerprint(data) == DEVELOPMENT_BASELINE
+    return data
+
+
+@pytest.fixture(scope="module")
+def development(snapshot, request):
+    data = snapshot
+    if hasattr(request, "param"):
+        scenario, index = request.param
+        # Test selection only. The graph sees the same customer and complaint fields as POST.
+        keys = [k for k, meta in data.private.items() if meta.answer.scenario == scenario]
+        assert len(keys) == 16
+        key = keys[index]
+        source = data.complaints[key]
+        # The approved adapter verifies one receipt at a time against customer-owned attempts.
+        inputs = [_project(replace(data, complaints={key: replace(source, evidence=(item,))}), key)
+                  for item in source.evidence if isinstance(item, GeneratedReceipt)]
+        statements = [item.text for item in source.evidence if isinstance(item, Observation)
+                      and item.source == "customer" and item.recorded_at <= M2_SNAPSHOT]
+        case = InvestigationInput(context=InvestigationContext(customer_id=source.customer_id,
+            employee_id=EMPLOYEE_ID, effective_at=M2_SNAPSHOT), complaint=Complaint(
+            text=" ".join([source.text, *statements]), receipts=tuple(item.complaint.receipts[0] for item in inputs),
+        ))
+    else:
+        case = development_input(development_only=True)
     bank = data.banking
     customer, = [c for c in bank["customers"] if c.customer_id == case.context.customer_id]
     card, = [c for c in bank["cards"] if c.customer_id == customer.customer_id]
-    receipt, = case.complaint.receipts
-    tx, = [t for t in bank["transactions"] if t.card_id == card.card_id
-           and t.merchant_order_reference == receipt.order_reference and t.amount == receipt.amount]
-    merchant, = [m for m in bank["merchants"] if m.merchant_id == tx.merchant_id]
-    rows = [customer, card, merchant, tx]
-    for name in ("authorizations", "clearing_records", "reversals", "ledger_entries", "disputes"):
-        rows.extend(r for r in bank[name] if r.transaction_id == tx.transaction_id)
-    assert not any(r.transaction_id == tx.transaction_id for r in bank["refunds"])
+    # Include the customer's background purchases for the full development sweep.
+    transactions = [t for t in bank["transactions"] if t.card_id == card.card_id]
+    if not hasattr(request, "param"):
+        transactions = [t for t in transactions if
+                        t.merchant_order_reference == case.complaint.receipts[0].order_reference]
+        assert len(transactions) == 1
+    tx_ids = {tx.transaction_id for tx in transactions}
+    merchants = {tx.merchant_id for tx in transactions}
+    rows = [customer, card, *transactions, *(m for m in bank["merchants"] if m.merchant_id in merchants)]
+    for name in ("authorizations", "clearing_records", "reversals", "refunds", "disputes"):
+        rows.extend(r for r in bank[name] if r.transaction_id in tx_ids)
+    refunds = {r.refund_id for r in bank["refunds"] if r.transaction_id in tx_ids}
+    rows.extend(e for e in bank["ledger_entries"] if e.transaction_id in tx_ids or e.refund_id in refunds)
     return case, rows
 
 
@@ -114,7 +147,7 @@ def record(engine):
 
 
 @pytest.fixture(autouse=True)
-def provider(runtime):
+def provider(runtime, development):
     connections = []
     event.listen(runtime, "checkout", lambda *args: connections.append("checkout"))
     event.listen(runtime, "checkin", lambda *args: connections.pop())
@@ -126,7 +159,7 @@ def provider(runtime):
             return interactions.Interaction.model_validate({
                 "status": "requires_action", "steps": [{
                     "type": "function_call", "name": "search_transactions", "id": "private_call",
-                    "arguments": {"amount": "672.63"},
+                    "arguments": {"amount": str(development[0].complaint.receipts[0].amount)},
                 }],
             })
         facts = json.loads(options["input"].split("\n", 1)[1])["facts"]
@@ -331,3 +364,86 @@ def test_corrupt_summary(client, runtime, payload, provider):
     response = client.get(response.headers["location"])
     assert response.status_code == 503 and "result" not in response.json()
     assert provider.call_count == 2
+
+
+@pytest.mark.parametrize("development", [(f"S{i}", j) for i in range(1, 6) for j in range(16)],
+                         indirect=True, ids=lambda x: f"{x[0]}-{x[1]}")
+def test_duplicate_development(client, payload, runtime, provider, development, request):
+    scenario, _ = request.node.callspec.params["development"]
+    case, _ = development
+    price = case.complaint.receipts[0].amount
+    # Independent expectations for the five fixture shapes.
+    zero = Decimal("0.00")
+    reason, gross, reversal, refund, net, excess = {
+        "S1": ("posted_and_held", price, zero, zero, price, zero),
+        "S2": ("duplicate_debit", price * 2, zero, zero, price * 2, price),
+        "S3": ("independent_purchases", price * 2, zero, zero, price * 2, zero),
+        "S4": ("duplicate_reversed", price * 2, price, zero, price, zero),
+        "S5": ("duplicate_refunded", price * 2, zero, price, price, zero),
+    }[scenario]
+    response = client.post("/investigations", json=payload)
+    assert response.status_code == 201
+    body = response.json()
+    assert body["termination_reason"] == "determined" and body["execution_status"] == "completed"
+    assert body["routing"]["action"] == "financial_review"
+    assert body["result"] == {"status": "unresolved", "net_deduction": str(net),
+                              "outstanding_excess": str(excess)}
+    assert client.get(response.headers["location"]).json() == body
+    row = record(runtime)
+    assert (row["net_deduction"], row["outstanding_excess"]) == (net, excess)
+    out = deserialize_outcome(row["outcome"])
+    r = out.reconciliation
+    assert r.reasons == (reason,)
+    assert (r.gross_posted_debits, r.posted_reversal_credits, r.posted_refund_credits) == (
+        gross, reversal, refund,
+    )
+    assert r.purchase_obligation == (2 * price if scenario == "S3" else price)
+    if scenario == "S1":
+        assert body["outstanding_hold"] == str(price)
+    elif "payments" in row["outcome"]["provenance"]:
+        assert body["outstanding_hold"] == "0.00"
+    else:
+        assert body["outstanding_hold"] is None
+    if scenario == "S5":
+        assert "fully offset by a refund" in body["explanation"]
+    sources = {c["kind"]: resolve_citation(out, c["ref"]) for c in body["citations"]}
+    assert len(sources["debits"].posting_ids) == (1 if scenario == "S1" else 2)
+    assert len(sources["refund"].posting_ids) == int(scenario == "S5")
+    assert len(sources["reversal"].posting_ids) == int(scenario == "S4")
+    assert all(str(key) not in response.text for key in (*r.entry_ids, r.transaction_id, *r.authorization_ids))
+    assert out.metrics.tool_executions <= 6 and provider.call_count == out.metrics.logical_calls <= 2
+
+
+@pytest.mark.parametrize("development", [("S1", 0)], indirect=True)
+def test_reject_substituted_receipt(client, payload, runtime, provider):
+    response = client.post("/investigations", json=payload)
+    assert response.status_code == 201
+    row = record(runtime)
+    stored = row["outcome"]
+    # Internally consistent, but no longer matches the immutable submitted receipt.
+    stored["provenance"]["receipts"][0]["merchant_name"] = "Other merchant"
+    for payment in stored["provenance"]["payments"]:
+        payment["transaction"]["merchant_name"] = "Other merchant"
+    deserialize_outcome(stored)
+    with runtime.begin() as db:
+        db.execute(TABLE.update().where(TABLE.c.id == row["id"]).values(outcome=stored))
+    result = client.get(response.headers["location"])
+    assert result.status_code == 503 and "Other merchant" not in result.text
+    assert provider.call_count == 1
+
+
+@pytest.mark.parametrize("development", [(f"S{i}", j) for i in range(6, 9) for j in range(16)], indirect=True)
+def test_development_routing(client, payload, development, request):
+    scenario, _ = request.node.callspec.params["development"]
+    response = client.post("/investigations", json=payload)
+    assert response.status_code == 201
+    body = response.json()
+    assert client.get(response.headers["location"]).json() == body
+    assert body["routing"]["action"] == {"S6": "urgent_review", "S7": "clarify", "S8": "existing_dispute"}[scenario]
+    if scenario == "S8":
+        price = development[0].complaint.receipts[0].amount
+        assert body["routing"]["dispute_statuses"] == ["UNDER_REVIEW"]
+        assert Decimal(body["result"]["outstanding_excess"]) == price
+        assert Decimal(body["result"]["net_deduction"]) == price * 2
+    else:
+        assert body["result"]["outstanding_excess"] is body["result"]["net_deduction"] is None

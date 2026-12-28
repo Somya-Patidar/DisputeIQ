@@ -114,6 +114,18 @@ class Discovery:
                 and self.clues.merchant_order_reference is None)
 
 
+def receipt_scope(receipts: tuple[Receipt, ...]) -> Receipt | None:
+    """Two distinct orders may share one bounded merchant and amount search."""
+    if len(receipts) == 1:
+        return receipts[0]
+    if len(receipts) == 2:
+        first, second = receipts
+        if (first.order_reference != second.order_reference and first.amount == second.amount
+                and first.merchant_name == second.merchant_name):
+            return first
+    return None
+
+
 class BankingTools:
     """Create once per investigation. Only dispatch results are model-visible."""
 
@@ -124,7 +136,7 @@ class BankingTools:
         self._discoveries: list[Discovery] = []
         self._context = investigation.context
         receipts = investigation.complaint.receipts
-        self._receipt = receipts[0] if len(receipts) == 1 else None
+        self._receipt = receipt_scope(receipts)
         self._transactions: dict[str, UUID] = {}
         self.payments: dict[str, PaymentEvidence] = {}
         self.disputes: dict[str, tuple[DisputeEvidence, ...]] = {}
