@@ -254,11 +254,40 @@ Use only the local synthetic environment. A fixed simulated employee can access 
 | `POST /investigations` | Accepts only `customer_id` and `complaint`. Commits a running row, executes the graph once and saves the terminal state. |
 | `GET /investigations/{id}` | Reads the saved employee-scoped view without running the graph. |
 
-A normal POST **writes to the configured database and can call Gemini** when a key is configured. Use the restricted runtime login at revision `bad661726a74`. Each POST creates a new case. Read the returned `Location` to check state instead of repeating a submission. A 201 response can include a controlled fallback or an indeterminate finding. Execution completion leaves the complaint unresolved. Monetary strings preserve exact INR amounts and JSON null means unknown.
+A normal POST **writes to the configured database and can call Gemini** when a key is configured. Use the restricted runtime login at revision `e493a27b19df`. Each POST creates a new case. Read the returned `Location` to check state instead of repeating a submission. A 201 response can include a controlled fallback or an indeterminate finding. Execution completion leaves the complaint unresolved. Monetary strings preserve exact INR amounts and JSON null means unknown.
 
 The complaint accepts an optional `payment_recognition` value of `recognized`, `unrecognized` or `unsure`. New completed investigations include `routing.action`, an employee instruction and the statuses of relevant duplicate disputes. Historical V1 and V2 investigations return `routing: null`. Financial balances remain in `result`.
 
 Invalid requests return 422 and missing or inaccessible records return 404. A persisted execution failure returns 500 with a case ID and controlled failure code. Storage failures return 503. If an ID is available, check it with GET. An interrupted write can leave a running case that needs manual review.
+
+### Policy guidance for duplicate deductions
+
+New V4 responses include `policy` with the verified or provisional finding, employee instruction, missing evidence, limitations, source, failure state and citations. Each citation includes a local guidance summary, authority, version, locator, stable section ID and source SHA-256. Guidance summaries are paraphrases. V1–V3 return `policy: null`. GET uses the stored decision and requires no encoder, policy lookup or Gemini call.
+
+For verified payments the service constructs a query from controlled findings and checks the event and review dates. It combines hybrid candidates with mandatory provisions, restricting the model projection to relevant simulated procedure passages. One additional structured Gemini call can prioritize supported reasons and select optional references. Server code controls financial values and actions. The policy request has a 512-output-token cap and no retries. A denial bypasses model calls and search for policy passages. Pinned intake safeguards remain available without a verified event. Missing evidence and failures preserve the financial findings and routing. No filing, regulatory award or other sensitive action is executed.
+
+For the opt-in comparison, provision the local CPU model, approved development policies and an empty migrated test database. The following uses mocked Gemini and reads the development corpus through the restricted role. All API writes use isolated test fixtures.
+
+```bash
+DISPUTEIQ_COMPARE_C1=1 HF_HUB_OFFLINE=1 backend/.venv/bin/python -W error -m pytest -q -s -m banking \
+  backend/tests/integration/test_investigation_api.py -k 'duplicate_development or development_routing'
+```
+
+The run writes local measurements and six private synthetic smoke inputs under ignored `evaluation/results/`. Keep them local. The comparison uses a separate C1 checklist and excludes cases without trusted payment context from the ranking denominator. Repeated fixture shapes limit generalization. A successful mock cannot verify real model quality.
+
+Of the 128 C1 cases, 96 had trusted payment context across six normalized questions. Hybrid retrieval alone covered every required provision in 16/96 cases. Both mandatory-only evidence and hybrid retrieval with mandatory provisions covered 96/96. Incremental semantic benefit remains unproven.
+
+The V4 reader checks the original evidence, applicability, source identities, model selection and rendering against a frozen contract. The model orders reasons by returning the exact route, finding alias `F1` and unique citation aliases. The request restricts these choices to the current case. The application checks mandatory coverage independently and rejects unsupported choices. The CLI reports fixed rejection categories, known field names and counts. Rejected model text stays out of reports and saved outcomes.
+
+From the repository root, run the six pinned cases with mocked SDK transport, a dummy credential, read-only development access and the pinned local model.
+
+```bash
+PYTHONPATH=backend HF_HUB_OFFLINE=1 GEMINI_API_KEY=offline-dummy backend/.venv/bin/python -W error -m scripts.policy_smoke --offline-sdk
+```
+
+Add `--duplicate` for the confirmed duplicate or `--policy-only` to mock planning and assessment, check the scoped banking findings and exercise just the policy request. With neither mode nor scope specified, the CLI only checks inputs and configuration.
+
+Only after separate authorization, use the configured credential and default Gemini model, omit the dummy override and replace `--offline-sdk` with `--live`. The physical ceilings are one request with `--policy-only`, three with `--duplicate` and eleven for all six cases. Retries are disabled and unexpected results stop the run.
 
 ### Offline example with the approved development receipt
 
@@ -364,7 +393,7 @@ flowchart TD
 
 The investigation service coordinates evidence gathering and persistence. A bounded LangGraph agent selects evidence requests. Python rules will determine eligibility, and authorized handlers will recheck approvals before executing simulated actions.
 
-M2 uses the Gemini SDK directly. Groq integration and a shared provider interface are deferred until M7, subject to reliability and quota needs. The standalone policy evaluator compares metadata, BM25, local BGE with pgvector and reciprocal rank fusion. Investigation integration remains pending.
+M2 uses the Gemini SDK directly. Groq integration and a shared provider interface are deferred until M7, subject to reliability and quota needs. The standalone policy evaluator compares metadata, BM25, local BGE with pgvector and reciprocal rank fusion. C1 uses hybrid retrieval with mandatory provisions and deterministic controls.
 
 ### Roadmap and evaluation
 
