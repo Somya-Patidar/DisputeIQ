@@ -1,67 +1,89 @@
 import { useState } from 'react'
-import type { Action, Investigation } from '@/lib/api'
+import type { Investigation } from '@/lib/api'
+import { financialSummary, guidance, ist } from '@/lib/results'
 import { Card } from '@/components/ui/card'
+import { Evidence } from './Evidence'
+import { NextStep, PolicyReferences } from './Guidance'
 import { Icon } from './Icon'
+import './result.css'
 
-const actions: Record<Action, string> = {
-  clarify: 'Clarification needed', manual_review: 'Manual review required',
-  urgent_review: 'Urgent escalation', financial_review: 'Financial review',
-  existing_dispute: 'Existing dispute',
+interface Props {
+  view: Investigation
+  refresh: () => void
+  back: () => void
 }
 
-function amount(value?: string | null) {
-  return value == null ? 'Unknown' : '₹' + value
-}
-
-export function Result({ view, refresh, back }: { view: Investigation; refresh: () => void; back: () => void }) {
+function InvestigationHeader({ view, refresh, back }: Props) {
   const [copy, setCopy] = useState('')
-  const { result, execution_status, routing, policy, termination_reason } = view
-  const completed = execution_status === 'completed'
-  const urgent = routing?.action === 'urgent_review'
-  return <>
-    <h1>Investigation result</h1>
-    <div className="identifier flex flex-wrap items-center gap-2">
-      <span>Investigation ID</span><code>{view.id}</code>
-      <button aria-label="Copy investigation ID" className="icon" onClick={async () => {
-        try {
-          await navigator.clipboard.writeText(view.id)
-          setCopy('Copied')
-        } catch { setCopy('Select the ID and copy it manually.') }
-      }}><Icon name="copy" /></button><span role="status">{copy}</span>
+  const dates = [
+    ['Created', view.created_at], ['Completed', view.completed_at], ['Banking snapshot', view.effective_at],
+  ]
+  return <div className="case-heading">
+    <div className="row flex-wrap">
+      <h1>Investigation result</h1>
+      <div className="flex flex-wrap items-center gap-4">
+        <button onClick={refresh}><Icon name="refresh" size={16} />Refresh status</button>
+        <button className="outline-btn" onClick={back}><Icon name="plus" />New investigation</button>
+      </div>
     </div>
-    <Card className="panel result">
-      <div className="flex flex-wrap gap-x-10 gap-y-3">
-        <p>Execution <strong className={'badge ' + execution_status}>{execution_status}</strong></p>
-        <p>Complaint <strong className="badge">{result?.status ?? 'Unavailable'}</strong></p>
+    <div className="row flex-wrap my-3">
+      <div className="identifier">
+        <span>Investigation ID</span><code>{view.id}</code>
+        <button aria-label="Copy investigation ID" className="icon" onClick={async () => {
+          try {
+            await navigator.clipboard.writeText(view.id)
+            setCopy('Copied')
+          } catch { setCopy('Select the ID and copy it manually.') }
+        }}><Icon name="copy" size={16} /></button><span role="status">{copy}</span>
       </div>
-      {!completed ? <div role="alert" className={execution_status === 'failed' ? 'notice danger' : 'notice'}>
-        <h2>{execution_status === 'running' ? 'Investigation in progress' : 'Investigation failed'}</h2>
-        <p>{execution_status === 'running' ? 'Check the saved status again later. Do not submit a second investigation.'
-          : view.failure_code === 'invalid_outcome' ? 'The result could not be verified. Refer this ID for manual review.'
-          : 'The investigation could not finish. Refer this ID for manual review.'}</p>
-      </div> : <>
-        {routing && <div role={urgent ? 'alert' : 'status'} className={'notice ' + (urgent ? 'danger' : routing.action === 'clarify' ? 'warning' : '')}>
-          <h2>{actions[routing.action]}</h2>
-          <p>{policy?.next_step || routing.instruction}</p>
-        </div>}
-        <div>
-          <h2>Financial findings</h2>
-          {termination_reason !== 'determined' && <p className="muted mt-2">A final financial determination is unavailable.</p>}
-          <dl className="amounts">
-            <div><dt>Net deduction</dt><dd>{amount(result?.net_deduction)}</dd></div>
-            <div><dt>Outstanding excess</dt><dd>{amount(result?.outstanding_excess)}</dd></div>
-            {view.outstanding_hold != null && <div><dt>Outstanding hold</dt><dd>{amount(view.outstanding_hold)}</dd></div>}
-          </dl>
-          <p>{policy?.finding || view.explanation}</p>
-          {!routing && <p className="muted mt-3">No routing instruction was saved with this investigation.</p>}
-          {(policy?.source === 'fallback' || view.explanation_source === 'fallback') &&
-            <p className="muted mt-3">Fallback guidance was used. Review the available information before proceeding.</p>}
-        </div>
-      </>}
-      <div className="flex flex-wrap justify-end gap-3">
-        <button className="outline-btn" onClick={refresh}>Refresh status</button>
-        <button className="primary" onClick={back}><Icon name="plus" />New investigation</button>
+      <div className="statuses">
+        <p>Execution <strong className={'badge ' + view.execution_status}>{view.execution_status}</strong></p>
+        <p>Complaint <strong className="badge">{view.result?.status ?? 'Unavailable'}</strong></p>
       </div>
-    </Card>
-  </>
+    </div>
+    <div className="dates">
+      {dates.map(([label, value]) => value && <div key={label}>{label} <time dateTime={value}>{ist(value)}</time></div>)}
+    </div>
+  </div>
+}
+
+function Finding({ view }: { view: Investigation }) {
+  const { label, headline, provisional, amounts } = financialSummary(view)
+  return <Card className="panel finding">
+    <div>
+      <div className={'eyebrow ' + (provisional ? 'provisional' : '')}>
+        <Icon name={view.termination_reason === 'determined' ? 'check' : 'info'} />{label}
+      </div>
+      <h2>{headline}</h2>
+    </div>
+    {!!amounts.length && <dl>
+      {amounts.map(({ label, value }) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}
+    </dl>}
+  </Card>
+}
+
+function Incomplete({ view }: { view: Investigation }) {
+  const running = view.execution_status === 'running'
+  return <div role="alert" className={running ? 'notice' : 'notice danger'}>
+    <h2>{running ? 'Investigation in progress' : 'Investigation failed'}</h2>
+    <p>{running ? 'Check the saved status again later. Do not submit a second investigation.'
+      : view.failure_code === 'invalid_outcome' ? 'The result could not be verified. Refer this ID for manual review.'
+      : 'The investigation could not finish. Refer this ID for manual review.'}</p>
+  </div>
+}
+
+export function Result(props: Props) {
+  const { view } = props
+  const { urgent } = guidance(view)
+  return <article className="case">
+    <InvestigationHeader {...props} />
+    {view.execution_status !== 'completed' ? <Incomplete view={view} /> :
+      <div className={'result-layout' + (urgent ? ' urgent' : '')}>
+        {urgent && <NextStep view={view} />}
+        <Finding view={view} />
+        {!urgent && <NextStep view={view} />}
+        <Evidence view={view} />
+        {view.policy && <PolicyReferences policy={view.policy} />}
+      </div>}
+  </article>
 }

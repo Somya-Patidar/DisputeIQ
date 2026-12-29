@@ -1,4 +1,7 @@
 const paths = {
+  refresh: 'M20 4v6h-6M4 20v-6h6M4 10a8 8 0 0 1 15-2l1 2M4 14l1 2a8 8 0 0 0 15-2',
+  book: 'M12 6Q7 3 2 5v14q5-2 10 1 5-3 10-1V5q-5-2-10 1v14',
+  alert: 'M12 3 2 21h20L12 3Zm0 6v5m0 3v.2',
   plus: 'M12 5v14M5 12h14',
   folder: 'M3 18V5a1 1 0 0 1 1-1h6l2 3h7a1 1 0 0 1 1 1v2M3 19l3-8h16l-3 9H4Z',
   person: 'M16 8a4 4 0 1 1-8 0 4 4 0 1 1 8 0ZM4 21v-2c0-6 16-6 16 0v2',

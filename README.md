@@ -2,13 +2,13 @@
 
 DisputeIQ is a simulated tool for issuing-bank employees investigating domestic Indian Visa debit card purchases at points of sale and online.
 
-**M4 complete.** The employee workspace supports complaint intake and basic results for duplicate deductions. Failed payment and missing refund workflows are pending.
+**M4 complete.** The employee workspace supports complaint intake, financial evidence and policy guidance for duplicate deductions. Failed payment and missing refund workflows are pending.
 
 ## What works today
 
 | Component | Implemented and verified |
 | --- | --- |
-| Frontend | A responsive React and TypeScript workspace for customer selection, C1 submission and saved results. UI.1 browser verification used mocked API responses. |
+| Frontend | A responsive React and TypeScript workspace for customer selection, C1 submission and saved results. UI.1 and UI.2 browser verification used mocked API responses. |
 | Backend | FastAPI lists customers, runs and persists investigations, and reloads saved results. `GET /health` remains independent of database and provider configuration. |
 | Database | SQLAlchemy and Psycopg 3 provide pooled PostgreSQL connections. Opt-in tests verify the development database, application role, pgvector and connection release. |
 | Banking models | Ten SQLAlchemy mappings and an initial Alembic migration. PostgreSQL constraints, runtime permissions and a migration round-trip were verified on `disputeiq_test`. A separate investigation mapping and migration were verified on `disputeiq_test` at `bad661726a74`. |
@@ -49,6 +49,8 @@ Open [DisputeIQ](http://127.0.0.1:5173). Vite proxies `/api` to the loopback bac
 Customer selection loads one page at a time and requires the configured backend. Enter the complaint and leave payment recognition unspecified unless the customer supplied it. Add up to two receipts if available. Use INR and India time at or before 10 January 2026, 6:00 PM IST. For two orders the investigation supports the same merchant and amount with distinct references. Missing evidence can lead to clarification.
 
 **Run investigation creates a saved record and can call Gemini.** Open investigation accepts a UUID. A saved link uses `/#/investigations/<uuid>`. Reopening or refreshing reads the saved status. If submission is uncertain, check the returned ID before considering a new submission. A completed execution can leave a complaint unresolved.
+
+Select an assessment reference to inspect its banking evidence. Expand policy references for guidance paraphrases and source details. Earlier investigations may lack routing or policy guidance. The result API returns evidence summaries and omits customer identity, original complaint inputs and individual transaction records. Employee recommendations do not execute actions.
 
 From `frontend/`, run `npm run typecheck`, `npm run lint`, `npm run build` and `node --test tests/*.test.mjs` with Node 24. The Node tests mock fetch and require no database or provider credentials.
 

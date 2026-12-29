@@ -1,0 +1,172 @@
+.case { --pad: 24px; --quiet-blue: #edf3ff; overflow-wrap: anywhere; }
+.case-heading { margin-bottom: 22px; }
+.case .identifier, .statuses, .dates {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  font-size: 13px;
+  color: var(--muted-foreground);
+  gap: 8px;
+  margin: 0;
+}
+.case .identifier code { color: var(--foreground); }
+.statuses { gap: 16px; }
+.statuses .badge { margin-left: 3px; font-size: 12px; color: var(--foreground); }
+.statuses .completed { color: #086447; }
+.statuses .failed { color: #a11d31; }
+.dates { gap: 6px 22px; font-size: 12px; }
+.dates time { color: #354a69; margin-left: 4px; font-variant-numeric: tabular-nums; }
+
+.result-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 62fr) minmax(0, 38fr);
+  grid-template-areas: 'finding finding' 'evidence guide' 'evidence policy';
+  grid-template-rows: auto auto 1fr;
+  gap: 20px;
+  align-items: start;
+}
+.result-layout > * { min-width: 0; }
+.case .panel { gap: 0; padding: 0; }
+.case .finding {
+  grid-area: finding;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  padding: var(--pad);
+  gap: 20px;
+}
+.finding h2 { font-size: 21px; line-height: 1.33; max-width: 54ch; margin-top: 7px; }
+.eyebrow {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  color: #1a50d1;
+  font-size: 11px;
+  font-weight: 670;
+  letter-spacing: .09em;
+  text-transform: uppercase;
+}
+.finding .eyebrow svg { padding: 2px; background: var(--quiet-blue); border-radius: 50%; stroke-width: 2.5; }
+.finding .provisional { color: #804800; }
+.finding dl { display: flex; flex-shrink: 0; max-width: 54%; }
+.finding dl div { padding: 0 28px; border-left: 1px solid var(--line); }
+.finding dl div:last-child { padding-right: 6px; }
+.finding dt { font-size: 13px; }
+.finding dd { font-size: 26px; letter-spacing: -.035em; font-weight: 630; font-variant-numeric: tabular-nums; }
+
+.evidence { grid-area: evidence; }
+.evidence-title, .fact-heading, .case summary, .policies h2, .guidance h3, .references, .references button {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+.evidence-title { padding: 18px var(--pad); justify-content: space-between; }
+.case summary { cursor: pointer; list-style: none; }
+.case summary::-webkit-details-marker { display: none; }
+.case summary:focus-visible { outline-offset: -3px; border-radius: 4px; }
+.case summary > svg:last-child { margin-left: auto; color: #546884; }
+.case details[open] > summary > svg:last-child { transform: rotate(180deg); }
+.fact, .provision, .evidence section + section, .guidance section { border-top: 1px solid var(--line); }
+.fact summary, .provision > summary { padding: 14px var(--pad); gap: 14px; }
+.fact summary:hover, .provision > summary:hover, .fact[open], .provision[open] { background: #f7faff; }
+.fact-copy { flex: 1; font-size: 13px; line-height: 1.5; color: #465c79; }
+.fact-heading { color: var(--foreground); margin-bottom: 4px; flex-wrap: wrap; gap: 5px 10px; }
+.fact-heading strong { font-size: 14px; }
+.number, .references button span {
+  background: var(--quiet-blue);
+  color: #194ebf;
+  display: grid;
+  place-items: center;
+  font-weight: 600;
+  font-size: 12px;
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+  font-variant-numeric: tabular-nums;
+}
+.number { align-self: start; }
+.basis {
+  display: inline-block;
+  font-size: 11px;
+  line-height: 1.5;
+  font-weight: 550;
+  color: #50617a;
+  background: #edf1f7;
+  padding: 2px 8px;
+  border-radius: 10px;
+}
+.basis:first-letter { text-transform: uppercase; }
+.basis.observed { color: #09614d; background: #e6f6ef; }
+.basis.calculated, .disputes .basis { color: #194ebf; background: var(--quiet-blue); }
+.basis.uncertain { color: #834900; background: #fff2d1; }
+.fact-detail { padding: 0 var(--pad) 16px calc(var(--pad) + 40px); font-size: 13px; color: #39507a; }
+.assessment { padding: 19px var(--pad); }
+.claim { margin-top: 14px; }
+.references { margin-top: 8px; flex-wrap: wrap; }
+.references button { font-size: 13px; gap: 6px; }
+.references button span { width: 20px; height: 20px; }
+.explanation summary, .technical summary { color: var(--primary); font-size: 13px; font-weight: 540; margin-top: 16px; padding: 5px 0; }
+.explanation p { white-space: pre-line; font-size: 13px; margin-top: 12px; line-height: 1.75; }
+.no-evidence { padding: 0 var(--pad) 20px; }
+.advisory { color: #784509; margin-top: 8px; }
+
+.guidance { grid-area: guide; }
+.step { padding: 21px var(--pad); }
+.step:not(.danger, .warning) { background: var(--quiet-blue); }
+.step h2 { font-size: 20px; margin: 7px 0 5px; }
+.step p { line-height: 1.6; }
+.step:is(.warning, .danger) .eyebrow { color: inherit; }
+.guidance section { padding: 16px var(--pad); }
+.guidance h3 { font-size: 14px; font-weight: 620; margin-bottom: 6px; }
+.guidance section p { color: #465976; font-size: 13px; line-height: 1.55; }
+.guidance section p + p { margin-top: 5px; }
+.fallback h3 { color: #844900; }
+.disputes .basis { font-size: 13px; }
+.result-layout.urgent { grid-template-areas: 'guide guide' 'finding finding' 'evidence policy'; }
+.urgent .guidance { display: grid; grid-template-columns: 1fr 1fr; border-color: #efbdc3; }
+.urgent .step, .urgent .disputes, .urgent section:only-of-type { grid-column: 1/-1; }
+.urgent .step h2 { font-size: 24px; }
+.urgent .step p { font-weight: 550; font-size: 16px; }
+
+.policies { grid-area: policy; }
+.policies h2 { padding: 18px var(--pad); }
+.policies h2 svg { color: var(--primary); }
+.provision > summary { justify-content: space-between; line-height: 1.45; }
+.provision small { margin-top: 4px; }
+.provision-body { padding: 0 var(--pad) 18px; font-size: 13px; line-height: 1.55; }
+.provision-body h4 { font-weight: 600; margin-bottom: 4px; }
+.provision-body dl { margin-top: 14px; display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 8px 14px; }
+.provision-body dd { font-weight: 460; }
+.technical summary { padding-top: 12px; border-top: 1px solid var(--line); }
+.technical p { font-weight: 580; margin-top: 9px; }
+.technical code { font-size: 12px; color: #465976; }
+
+@media (max-width: 1050px) {
+  .case { --pad: 19px; }
+  .finding dl div { padding-inline: 16px; }
+  .finding h2 { font-size: 19px; }
+}
+@media (max-width: 880px) {
+  .result-layout { grid-template-columns: minmax(0, 1fr); grid-template-areas: 'finding' 'guide' 'evidence' 'policy'; grid-template-rows: auto; gap: 16px; }
+  .result-layout.urgent { grid-template-areas: 'guide' 'finding' 'evidence' 'policy'; }
+  .case .finding { flex-direction: column; align-items: stretch; }
+  .finding dl { max-width: none; border-top: 1px solid var(--line); padding-top: 14px; flex-wrap: wrap; gap: 14px 26px; }
+  .finding dl div { padding: 0; border: none; }
+  .finding dd { font-size: 22px; }
+}
+@media (max-width: 600px) {
+  .case { --pad: 16px; }
+  .case-heading .row:first-child { align-items: start; flex-direction: column; }
+  .case-heading button.outline-btn { font-size: 13px; padding: 8px 11px; }
+  .case .identifier { gap: 4px; }
+  .identifier > span:first-child { width: 100%; }
+  .case .identifier code { font-size: 12px; }
+  .statuses { gap: 6px 10px; font-size: 12px; }
+  .statuses .badge { padding-inline: 7px; }
+  .dates { display: grid; gap: 2px; }
+  .dates div { display: flex; flex-wrap: wrap; justify-content: space-between; }
+  .fact summary { gap: 9px; }
+  .fact-detail { padding-left: calc(var(--pad) + 35px); }
+  .urgent .guidance { display: flex; }
+  .evidence-title { flex-wrap: wrap; }
+}

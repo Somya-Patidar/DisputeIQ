@@ -150,7 +150,7 @@ nav button[aria-current] { color: var(--primary); border-bottom-color: currentCo
 main { padding-block: 36px 56px; }
 h1 { font-size: clamp(26px, 3vw, 32px); font-weight: 650; letter-spacing: -.04em; line-height: 1.25; }
 h2 { font-size: 18px; font-weight: 620; letter-spacing: -.025em; }
-.intro, .identifier { color: var(--muted-foreground); font-size: 15px; margin: 7px 0 26px; }
+.intro { color: var(--muted-foreground); font-size: 15px; margin: 7px 0 26px; }
 .workspace { display: grid; grid-template-columns: minmax(0, 1.92fr) minmax(340px, 1fr); align-items: start; gap: 24px; }
 .panel { padding: 0; gap: 0; box-shadow: 0 2px 4px #18305905; border: 1px solid var(--line); border-radius: 15px; }
 .intake { display: grid; gap: 23px; padding: 28px 30px; }
@@ -222,12 +222,9 @@ dialog::backdrop { background: #0b1d4066; }
 .notice p { margin-top: 4px; }
 .warning { background: #fff5de; color: #784509; }
 .danger, .badge.failed { background: #fff0f1; color: #a11d31; }
-.result { padding: 28px; gap: 24px; }
 .badge { display: inline-block; margin-left: 6px; padding: 4px 10px; border-radius: 20px; text-transform: capitalize; background: #edf1f8; }
 .badge.completed { background: #e2f6ee; color: #086447; }
 code { font-size: 13px; overflow-wrap: anywhere; }
-.amounts { display: flex; gap: 24px 60px; flex-wrap: wrap; margin: 16px 0; }
-.amounts dd { font-size: 22px; overflow-wrap: anywhere; }
 @media (min-width: 961px) and (max-width: 1060px) {
   .intake, .footer { padding-inline: 20px; }
   .choices label { padding-inline: 8px; gap: 6px; font-size: 13px; }
@@ -246,7 +243,7 @@ code { font-size: 13px; overflow-wrap: anywhere; }
   nav button { height: 48px; font-size: 13px; gap: 4px; }
   .environment { font-size: 11px; }
   main { padding-block: 24px; }
-  .intake, .overview, .result, .scope { padding: 20px; }
+  .intake, .overview, .scope { padding: 20px; }
   .intake { gap: 20px; }
   .choices { grid-template-columns: 1fr; }
   .choices label { padding-block: 8px; }
@@ -259,4 +256,11 @@ code { font-size: 13px; overflow-wrap: anywhere; }
 @media (max-width: 370px) {
   .card-art, nav svg { display: none; }
   nav { justify-content: space-between; gap: 3px; }
+}
+
+.security-inline { display: none; }
+@media (max-width: 960px) {
+  .security { display: none; }
+  .security-inline { display: flex; padding: 8px 0 0; gap: 8px; }
+  .customer small { word-break: break-all; }
 }

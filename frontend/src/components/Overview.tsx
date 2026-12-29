@@ -20,6 +20,13 @@ function CardArt() {
   </svg>
 }
 
+export function Security({ inline = false }: { inline?: boolean }) {
+  return <div className={inline ? 'security security-inline' : 'security flex gap-3'}>
+    <Icon name="shield" size={20} />
+    <p>Use synthetic data only. Never include a full card number, PIN, CVV or one-time password.</p>
+  </div>
+}
+
 export function Overview({ customer, receipts, recognition }: Draft) {
   return <aside>
     <Card className="panel">
@@ -48,9 +55,6 @@ export function Overview({ customer, receipts, recognition }: Draft) {
         </div>
       </div>
     </Card>
-    <div className="security flex gap-3">
-      <Icon name="shield" size={20} />
-      <p>Use synthetic data only. Never include a full card number, PIN, CVV or one-time password.</p>
-    </div>
+    <Security />
   </aside>
 }

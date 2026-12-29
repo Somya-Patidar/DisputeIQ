@@ -4,7 +4,7 @@ import type { Recognition, Submission } from '@/lib/api'
 import { Card } from '@/components/ui/card'
 import { CustomerDialog } from './Dialogs'
 import { Icon } from './Icon'
-import { Overview } from './Overview'
+import { Overview, Security } from './Overview'
 
 const choices: Record<Recognition, string> = {
   recognized: 'Recognized', unrecognized: 'Unrecognized', unsure: 'Unsure',
@@ -68,6 +68,7 @@ export function Intake({ picker, setPicker, busy, locked, run }: Props) {
               <textarea id="description" required {...validity('description')} value={text}
                 onChange={event => update({ text: event.target.value })}
                 placeholder="Describe what the customer reported, including any payment details…" />
+              <Security inline />
               <Feedback id="description" error={errors.description} />
             </div>
             <fieldset>

@@ -21,8 +21,8 @@ export interface Submission {
 }
 
 export type Action = 'urgent_review' | 'clarify' | 'manual_review' | 'existing_dispute' | 'financial_review'
-type Topic = 'charged_twice' | 'excess_remains' | 'reversal_posted' | 'refund_posted' | 'dispute_recorded' | 'unclear'
-interface Policy {
+export type Topic = 'charged_twice' | 'excess_remains' | 'reversal_posted' | 'refund_posted' | 'dispute_recorded' | 'unclear'
+export interface Policy {
   action: string
   finding: string
   next_step: string
@@ -103,6 +103,24 @@ function money(value: unknown): boolean {
   return value == null || (typeof value === 'string' && /^-?\d+(\.\d{1,2})?$/.test(value))
 }
 
+function strings(values: unknown): values is string[] {
+  return Array.isArray(values) && values.every(value => typeof value === 'string')
+}
+
+function readableEvidence({ citations, assessment, routing, policy }: Investigation): boolean {
+  return (citations === undefined || (Array.isArray(citations) && citations.every(item =>
+    item && strings([item.ref, item.kind, item.basis, item.text]))))
+    && (!assessment || (strings(assessment.findings) && strings(assessment.concerns)
+      && Array.isArray(assessment.claims) && assessment.claims.every(claim =>
+        claim && strings([claim.topic, claim.verdict]) && strings(claim.evidence))))
+    && (!routing || (Array.isArray(routing.dispute_statuses)
+      && routing.dispute_statuses.every(status => status === null || typeof status === 'string')))
+    && (!policy || (strings(policy.missing) && strings(policy.limitations)
+      && Array.isArray(policy.citations) && policy.citations.every(item =>
+        item && strings([item.source_id, item.version, item.authority, item.code,
+          item.locator, item.guidance, item.section_id, item.sha256]))))
+}
+
 // Only project validated values into UI. Never display arbitrary error bodies.
 function readable(view: Investigation): boolean {
   const { result, routing, policy } = view
@@ -110,7 +128,7 @@ function readable(view: Investigation): boolean {
     && (view.execution_status !== 'completed' || !!result)
     && (!result || (['resolved', 'unresolved'].includes(result.status)
       && money(result.net_deduction) && money(result.outstanding_excess)))
-    && money(view.outstanding_hold)
+    && money(view.outstanding_hold) && readableEvidence(view)
     && (!routing || (typeof routing.instruction === 'string'
       && ['clarify', 'urgent_review', 'manual_review', 'financial_review', 'existing_dispute'].includes(routing.action)))
     && (!policy || (typeof policy.next_step === 'string' && typeof policy.finding === 'string'))
