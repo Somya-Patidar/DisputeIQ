@@ -11,7 +11,7 @@ from app.db.models import PolicyChunk, PolicyCitation, PolicyDocument, PolicySec
 from app.retrieval.corpus import MANIFEST_VERSION, SNAPSHOT, Section, Source
 from app.retrieval.embedding import MODEL, PREPROCESSING, REVISION, split
 from migrations.database import MIGRATOR, DatabaseGuardError, verify_identity
-from migrations.schema import POLICY_REVISION, check_test_schema
+from migrations.schema import APPROVAL_REVISION, ACTION_REVISION, POLICY_REVISION, check_test_schema
 
 
 @dataclass
@@ -66,7 +66,8 @@ def store(db: Connection, documents: list[Document], *, test: bool) -> int:
     if db.exec_driver_sql("SELECT host(inet_server_addr()), inet_server_port()").one() != ("127.0.0.1", 5432):
         raise DatabaseGuardError("Only local ingestion is permitted")
     check_test_schema(db, downgrade=False)
-    if db.exec_driver_sql("SELECT version_num FROM public.alembic_version").scalar_one() != POLICY_REVISION:
+    revision = db.exec_driver_sql("SELECT version_num FROM public.alembic_version").scalar_one()
+    if revision not in (POLICY_REVISION, ACTION_REVISION, APPROVAL_REVISION):
         raise DatabaseGuardError("Expected the reviewed policy revision")
     added = 0
     for doc in documents:

@@ -186,3 +186,41 @@ test('paired authorization events preserve a nullable status and original mercha
     assert.ok(html.includes(text))
   }
 })
+
+test('operational states preserve the separate unresolved financial result', () => {
+  const proposal = {
+    id: '00000000-0000-4000-8000-000000000002', investigation_id: saved.id, version: 1,
+    amount: '19.55', currency: 'INR', created_at: saved.completed_at, kind: 'register_duplicate',
+    status: 'pending', decision: null, receipt: null,
+  }
+  const receipt = { reference: '00000000-0000-4000-8000-000000000003', registered_at: saved.completed_at }
+  const pending = render({ action: proposal })
+  assert.match(pending, /Approve registration/)
+  assert.match(pending, /₹19.55 INR/)
+  for (const [status, label] of Object.entries({
+    approved: 'Resume registration', rejected: 'Rejected', invalidated: 'Invalidated',
+    failed: 'Registration failed', executed: receipt.reference,
+  })) {
+    const action = { ...proposal, status, decision: status === 'rejected' ? status : 'approved',
+      receipt: status === 'executed' ? receipt : null }
+    const html = render({ action })
+    assert.ok(html.includes(label))
+    assert.match(html, /unresolved/)
+    assert.doesNotMatch(html, /Approve registration/)
+  }
+  assert.match(render({ approval_unavailable: true }), /Recover action/)
+  assert.doesNotMatch(render({ action: null }), /Approve registration|Recover action/)
+  assert.doesNotMatch(render(), /Employee action/)
+})
+
+test('reopened financial review offers explicit recovery without assuming eligibility', () => {
+  const fields = {
+    action: null, approval_unavailable: false, policy: { ...policy, source: 'validated_selection', failure: null },
+    routing: { action: 'financial_review', instruction: 'Review the evidence.', dispute_statuses: [] },
+  }
+  const html = render(fields)
+  assert.match(html, /Check for proposal/)
+  assert.doesNotMatch(html, /Approve registration|>Reject</)
+  assert.doesNotMatch(render({ ...fields, action: undefined }), /Check for proposal/)
+  assert.doesNotMatch(render({ ...fields, policy }), /Check for proposal/)
+})

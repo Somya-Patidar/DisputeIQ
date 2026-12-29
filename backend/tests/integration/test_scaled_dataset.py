@@ -8,6 +8,7 @@ from sqlalchemy import func, select, text
 
 from app.db.base import Base
 from app.db.models import SORTED_BANKING_TABLES
+from migrations.schema import APPROVAL_REVISION
 from migrations.database import MIGRATOR, guarded_connection
 from scripts.generation.dataset import generate_dataset
 from scripts.generation.validate import validate
@@ -23,7 +24,7 @@ def test_scaled_dataset_rollback() -> None:
     counts = {table.name: select(func.count()).select_from(table) for table in Base.metadata.tables.values()}
     with guarded_connection(MIGRATOR, test=True) as connection:
         assert connection.scalars(text("SELECT version_num FROM public.alembic_version")).all() == [
-            "e493a27b19df"
+            APPROVAL_REVISION
         ]
         assert all(connection.scalar(q) == 0 for q in counts.values())
         savepoint = connection.begin_nested()

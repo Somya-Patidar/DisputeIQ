@@ -49,8 +49,9 @@ COLUMNS = {
 
 def test_application_registration() -> None:
     configure_mappers()
-    # Complete application schema for revision e493a27b19df.
-    assert set(Base.metadata.tables) == set(COLUMNS) | {"investigations", "policy_documents", "policy_sections", "policy_citations", "policy_chunks"}
+    # Complete application schema for revision 7be19f04c2ad.
+    assert set(Base.metadata.tables) == set(COLUMNS) | {"action_proposals", "action_decisions", "action_audit_events",
+        "registered_payments", "dispute_registrations", "investigations", "policy_documents", "policy_sections", "policy_citations", "policy_chunks"}
     assert {mapper.class_ for mapper in Base.registry.mappers} == {
         getattr(models, name) for name in models.__all__
     }
@@ -111,7 +112,8 @@ from scripts.generation.dataset import generate_dataset
 from scripts.generation.validate import fingerprint, validate
 
 expected = set(sys.argv[1:])
-assert set(Base.metadata.tables) == expected | {"investigations", "policy_documents", "policy_sections", "policy_citations", "policy_chunks", extra.name}
+assert set(Base.metadata.tables) == expected | {"action_proposals", "action_decisions", "action_audit_events",
+        "registered_payments", "dispute_registrations", "investigations", "policy_documents", "policy_sections", "policy_citations", "policy_chunks", extra.name}
 data = generate_dataset(seed=42, reference_time=load.CUTOFF, cases_per_scenario=1,
                         development_only=True)
 assert set(data.banking) == expected
@@ -206,7 +208,10 @@ def test_postgresql_ddl_compiles_offline() -> None:
             assert f"CONSTRAINT {constraint.name} " in ddl
         for index in table.indexes:
             sql = str(CreateIndex(index).compile(dialect=postgres))
-            assert index.name and f"CREATE INDEX {index.name} " in sql
+            keyword = "CREATE UNIQUE INDEX" if index.unique else "CREATE INDEX"
+            assert index.name and f"{keyword} {index.name} " in sql
+            if index.name == "ix_action_proposals_current":
+                assert index.unique and "WHERE status <> 'invalidated'" in sql
 
 
 def test_money_and_source_checks() -> None:

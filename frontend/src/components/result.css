@@ -190,3 +190,17 @@
   .complaint-context dl { grid-template-columns: 1fr; gap: 2px; }
   .complaint-context dd { margin-bottom: 6px; }
 }
+
+.registration h3 { margin-top: 14px; }
+.registration .basis { padding: 4px 10px; font-size: 12px; }
+.registration .pending, .registration .approved { color: #884900; background: #fff3d6; }
+.registration .executed { color: #086447; background: #e3f7ee; }
+.registration .failed, .registration .invalidated { color: #96243b; background: #fff0f2; }
+.action-amount { font-size: 20px; font-weight: 640; letter-spacing: -.02em; font-variant-numeric: tabular-nums; }
+.registration .primary, .registration .outline-btn { padding: 10px 15px; font-size: 13px; }
+.receipt-ref { background: #f5f8fc; margin-top: 12px; padding: 12px; border-radius: 8px; font-size: 13px; }
+.receipt-ref code, .registration time { display: block; font-size: 12px; margin-top: 4px; }
+.registration time { color: #465976; font-variant-numeric: tabular-nums; }
+.action-history { margin-top: 16px; border-top: 1px solid var(--line); font-size: 13px; }
+.action-history summary { padding-top: 14px; color: var(--primary); font-weight: 560; }
+.action-history li { border-left: 2px solid #c6d8fa; padding-left: 12px; margin-top: 12px; }

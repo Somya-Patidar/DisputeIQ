@@ -52,7 +52,30 @@ export interface BankingEvent {
   order_reference: string | null
 }
 
+export type Decision = 'approved' | 'rejected'
+export type RegistrationStatus = 'pending' | Decision | 'executed' | 'invalidated' | 'failed'
+export interface Registration {
+  id: string
+  investigation_id: string
+  kind: 'register_duplicate'
+  version: number
+  status: RegistrationStatus
+  amount: string
+  currency: 'INR'
+  created_at: string
+  decision: Decision | null
+  receipt: { reference: string; registered_at: string } | null
+}
+export interface ActionEvent {
+  action_id: string
+  version: number
+  event: Exclude<RegistrationStatus, 'pending'> | 'proposed' | 'recovered'
+  created_at: string
+}
+
 export interface Investigation {
+  action?: Registration | null
+  approval_unavailable?: boolean
   context?: {
     customer_id: string
     complaint_text: string
@@ -187,4 +210,71 @@ export async function submit(input: Submission): Promise<Investigation> {
 export async function retrieve(id: string, signal: AbortSignal): Promise<Investigation> {
   if (!isId(id)) throw new ApiError(422)
   return read(await fetch('/api/investigations/' + id, { signal, cache: 'no-store' }), id)
+}
+
+export function validAction(action: Registration, id: string): boolean {
+  return !!action && isId(action.id) && action.investigation_id === id && action.kind === 'register_duplicate'
+    && Number.isSafeInteger(action.version) && action.version > 0 && action.currency === 'INR'
+    && typeof action.amount === 'string' && /^\d+(\.\d{1,2})?$/.test(action.amount)
+    && typeof action.created_at === 'string' && Number.isFinite(Date.parse(action.created_at))
+    && ['pending', 'approved', 'rejected', 'invalidated', 'executed', 'failed'].includes(action.status)
+    && (action.status !== 'pending' || action.decision === null)
+    && (action.status !== 'approved' || action.decision === 'approved')
+    && (action.status !== 'rejected' || action.decision === 'rejected')
+    && (action.status === 'executed'
+      ? action.decision === 'approved' && !!action.receipt && isId(action.receipt.reference)
+        && typeof action.receipt.registered_at === 'string' && Number.isFinite(Date.parse(action.receipt.registered_at))
+      : action.receipt === null)
+}
+
+export async function historyEvents(id: string, signal: AbortSignal): Promise<ActionEvent[]> {
+  if (!isId(id)) throw new ApiError(422)
+  const r = await fetch('/api/investigations/' + id + '/timeline', { signal, cache: 'no-store' })
+  if (!r.ok) throw new ApiError(r.status)
+  const events = await r.json()
+  if (!Array.isArray(events) || !events.every(e => isId(e?.action_id) && Number.isSafeInteger(e.version)
+    && ['proposed', 'approved', 'rejected', 'executed', 'invalidated', 'failed', 'recovered'].includes(e.event)
+    && typeof e.created_at === 'string' && Number.isFinite(Date.parse(e.created_at)))) throw new ApiError(502)
+  return events
+}
+
+export type Choice = { proposal: Registration; decision: Decision }
+
+export function matches(view: Investigation, proposal: Registration): boolean {
+  const a = view.action
+  return !view.approval_unavailable && !!a && validAction(a, view.id) && a.status === 'pending'
+    && proposal.investigation_id === view.id && a.id === proposal.id && a.version === proposal.version
+    && a.amount === proposal.amount && a.currency === proposal.currency
+}
+
+// An explicit decision gets a fresh version check. After an ambiguous write, only read saved state.
+export async function operate(id: string, choice: Choice | null, signal: AbortSignal) {
+  if (!isId(id)) throw new ApiError(422)
+  if (choice) {
+    const latest = await retrieve(id, signal)
+    if (!matches(latest, choice.proposal)) return { view: latest, message: 'The saved action changed. Review the latest status.' }
+  }
+  signal.throwIfAborted()
+  try {
+    const path = choice ? '/api/actions/' + choice.proposal.id + '/decision' : '/api/investigations/' + id + '/run'
+    const r = await fetch(path, {
+      method: 'POST', redirect: 'error', signal,
+      ...(choice && { headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ decision: choice.decision, version: choice.proposal.version }) }),
+    })
+    if (!r.ok) throw new ApiError(r.status)
+    const action: Registration | null = await r.json()
+    if (action === null ? choice !== null : !validAction(action, id)
+      || (choice && (action.id !== choice.proposal.id || action.version !== choice.proposal.version))) {
+      throw new ApiError(502)
+    }
+    return { action, message: '' }
+  } catch (error) {
+    signal.throwIfAborted()
+    const view = await retrieve(id, signal)
+    const message = error instanceof ApiError && error.status === 409
+      ? 'The request conflicts with the saved action. Review the latest status.'
+      : 'The request could not be confirmed. The latest saved status is shown.'
+    return { view, message }
+  }
 }

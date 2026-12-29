@@ -4,7 +4,7 @@ import { Icon } from './Icon'
 
 type Close = { close: () => void }
 
-function Modal({ title, children, close }: Close & { title: string; children: ReactNode }) {
+export function Modal({ title, children, close }: Close & { title: string; children: ReactNode }) {
   const ref = useRef<HTMLDialogElement>(null)
   useEffect(() => {
     const dialog = ref.current!
