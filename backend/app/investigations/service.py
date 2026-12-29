@@ -10,6 +10,7 @@ from sqlalchemy import Connection, Engine, RowMapping, func, select
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.actions.contracts import Action, Unavailable
+from app.agent.discovery import DiscoveryRecord
 from app.agent.finalization import Assessment
 from app.agent.graph import M2_SNAPSHOT, EvidenceProvenance, InvestigationOutcome, PairedEvidence, run_investigation
 from app.db.models import Customer, Investigation
@@ -55,6 +56,7 @@ class InvestigationView(BaseModel):
     created_at: Instant
     completed_at: Instant | None
     failure_code: FailureCode | None
+    discovery: DiscoveryRecord | None = None
     policy: Recommendation | None = None
     routing: Route | None = None
     result: InvestigationResult | None = None
@@ -109,7 +111,7 @@ def _view(row: RowMapping) -> InvestigationView:
     out = validated_outcome(row, complaint)
     explanation = out.explanation
     return InvestigationView(
-        **fields, routing=out.routing, result=out.result, termination_reason=out.termination_reason,
+        **fields, discovery=out.discovery, routing=out.routing, result=out.result, termination_reason=out.termination_reason,
         outstanding_hold=out.reconciliation.outstanding_hold if isinstance(out.reconciliation, PairedResult) else None,
         explanation=explanation.text, explanation_source=explanation.source,
         citations=tuple(Citation.saved(out, f) for f in explanation.facts),
@@ -209,7 +211,7 @@ def start_investigation(engine: Engine, customer_id: UUID, complaint: Complaint)
         failure = "execution_failed"
     else:
         try:
-            stored = serialize_outcome(recommend(outcome, engine))
+            stored = serialize_outcome(outcome if outcome.discovery else recommend(outcome, engine))
         except Exception:
             failure = "invalid_outcome"
 
@@ -219,7 +221,7 @@ def start_investigation(engine: Engine, customer_id: UUID, complaint: Complaint)
         # A lost commit acknowledgement is ambiguous. Never replay or overwrite the result.
         raise PersistenceError(key) from None
 
-    if view.execution_status == "completed":
+    if view.execution_status == "completed" and not view.discovery:
         from app.actions import business, workflow
 
         try:

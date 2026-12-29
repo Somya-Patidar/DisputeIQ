@@ -1,6 +1,7 @@
 """Exercise the actual PostgreSQL search with rollback-only payment attempts."""
 
 from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from uuid import UUID
@@ -143,3 +144,69 @@ def test_ties_and_truncation(db: Connection) -> None:
     result = search_transactions(db, CONTEXT, ten)
     assert ids(result) == list(range(200, 210))
     assert not result.has_more
+
+
+@contextmanager
+def refund_fixture(db: Connection) -> Iterator[None]:
+    savepoint = db.begin_nested()
+    try:
+        yield
+    finally:
+        savepoint.rollback()
+
+
+def test_reference_ownership_cutoff_and_indirect_credits(db: Connection) -> None:
+    from app.banking.refunds import trace_refund_reference
+    from app.db.models import LedgerEntry, Refund
+
+    with refund_fixture(db):
+        for key, card, tx, ref, age in [
+            (1, 10, 100, "shared", 1), (2, 11, None, "shared", 1),
+            (3, 12, 104, "shared", 1), (4, 12, None, "foreign", 1),
+            (5, 10, 105, "future-payment", 1), (6, 11, None, "future", -1),
+            (7, 11, None, "pending", 1), (8, 10, 100, "failed", 1),
+            (9, 10, 100, "replacement", 1),
+        ]:
+            db.execute(Refund.__table__.insert().values(
+                refund_id=UUID(int=key), card_id=UUID(int=card), transaction_id=UUID(int=tx) if tx else None,
+                refund_reference=ref, amount="8.00", currency="INR", status="FAILED" if key == 8 else "POSTED",
+                observed_at=CUTOFF - age*HOUR, initiated_at=CUTOFF - age*HOUR,
+                failed_at=CUTOFF if key == 8 else None,
+            ))
+            if key != 8:
+                db.execute(LedgerEntry.__table__.insert().values(
+                    entry_id=UUID(int=key), refund_id=UUID(int=key), direction="CREDIT", amount="8.00",
+                    posted_at=CUTOFF + HOUR if key in (6, 7) else CUTOFF,
+                ))
+        shared = trace_refund_reference(db, CONTEXT, "shared")
+        assert shared.exact and shared.linked is None
+        assert [c.refund_id.int for c in shared.candidates] == [1, 2]
+        assert [c.entry_id.int for c in shared.credits] == [1, 2]
+        for ref in ("foreign", "future-payment", "future", "SHARED", "sh%"):
+            result = trace_refund_reference(db, CONTEXT, ref)
+            assert not result.candidates and not result.credits
+        unknown = trace_refund_reference(db, CONTEXT, "no-match", Decimal("8.00"))
+        assert not unknown.exact and unknown.linked is None
+        assert [c.refund_id.int for c in unknown.candidates] == [2, 7]
+        assert [e.entry_id.int for e in unknown.credits] == [2]
+        pending = trace_refund_reference(db, CONTEXT, "pending")
+        assert pending.candidates[0].status is None and not pending.credits
+        failed = trace_refund_reference(db, CONTEXT, "failed")
+        assert failed.candidates[0].status == "FAILED" and not failed.credits
+        assert failed.linked == trace_refund_reference(db, CONTEXT, "replacement").linked == UUID(int=100)
+
+
+def test_refund_reference_is_not_a_unique_key(db: Connection) -> None:
+    from app.banking.refunds import trace_refund_reference
+    from app.db.models import Refund
+
+    with refund_fixture(db):
+        db.execute(Refund.__table__.insert(), [
+            dict(refund_id=UUID(int=i), card_id=UUID(int=10), transaction_id=UUID(int=100),
+                 refund_reference="many", amount="1.00", currency="INR", status="PROCESSING",
+                 observed_at=CUTOFF, initiated_at=CUTOFF)
+            for i in range(1, 12)
+        ])
+        trace = trace_refund_reference(db, CONTEXT, "many")
+        assert trace.exact and trace.has_more and trace.linked is None
+        assert [c.refund_id.int for c in trace.candidates] == list(range(1, 11))

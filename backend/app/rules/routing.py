@@ -86,6 +86,8 @@ def decide(assertion: Assertion, reason: str | None, determination: str,
         action, message = "clarify", "You described both one and two purchases. Confirm which you made and provide each order receipt."
     elif assertion == "uncertain":
         action, message = "clarify", "Which payments do you recognize making or authorizing?"
+    elif reason == "discovery_clarify":
+        action, message = "clarify", "Request the missing purchase, merchant or refund evidence before proceeding."
     elif reason == "clarification_required":
         action, message = "clarify", "Which entries refer to the same purchase? Supply the order reference for each."
     elif reason == "unsupported_receipts":

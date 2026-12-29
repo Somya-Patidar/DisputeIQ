@@ -322,6 +322,24 @@ Banking `citations[].events[]` expose `kind`, `amount`, `occurred_at`, nullable 
 
 Invalid requests return 422 and missing or inaccessible records return 404. A persisted execution failure returns 500 with a case ID and controlled failure code. Storage failures return 503. If an ID is available, check it with GET. An interrupted write can leave a running case that needs manual review.
 
+### M6.1 discovery-only submissions
+
+To investigate a lead without a normal receipt, supply structured clues in the existing complaint. For example, a synthetic complaint object could contain
+
+```json
+{
+  "text": "Checkout failed and the shop later sent a refund notice.",
+  "clues": {"merchant_name": "Example Shop", "amount": "250.00", "purchase_date": "2026-01-08",
+            "refund_reference": "demo-advice-1", "promised_amount": "100.00"},
+  "observations": [{"source": "merchant", "kind": "refund_initiated",
+                    "observed_at": "2026-01-09T10:00:00+05:30", "amount": "100.00"}]
+}
+```
+
+A non-null `clues` object or nonempty `observations` selects discovery only, even alongside a receipt. A purchase search requires an order reference (`order_reference`) or the full merchant and amount. Dates narrow the search by India calendar day. A refund trace requires a submitted reference. An unmatched reference and a promised amount can surface unallocated credits on the customer's cards. Only explicit bank links can associate a refund with a payment. Submitted observations are unverified.
+
+The saved `discovery` summary records the selected operations, candidate counts, incomplete coverage and missing information. A completed discovery execution leaves financial amounts unknown and cannot create a proposal. The immutable result can be read through GET. Answer submission, C2/C3 reconciliation and document uploads are pending. Omit the new fields for the existing receipt-based C1 workflow.
+
 ### Policy guidance for duplicate deductions
 
 New V4 responses include `policy` with the verified or provisional finding, employee instruction, missing evidence, limitations, source, failure state and citations. Each citation includes a local guidance summary, authority, version, locator, stable section ID and source SHA-256. Guidance summaries are paraphrases. V1–V3 return `policy: null`. GET uses the stored decision and requires no encoder, policy lookup or Gemini call.

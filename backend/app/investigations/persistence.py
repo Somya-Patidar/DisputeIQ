@@ -9,7 +9,8 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, model_validator
 
-from app.agent.budget import Metrics
+from app.agent.budget import MAX_ATTEMPTS, MAX_OPERATIONS, Metrics
+from app.agent.discovery import DiscoveryRecord
 from app.agent.finalization import (
     Assessment, Explanation, Fact, _Balance, _Debits, _Disputes, _Refund, _Reversal,
     _render, explain_pair, grounded, project_facts,
@@ -217,14 +218,19 @@ def serialize_outcome(outcome: InvestigationOutcome) -> dict[str, object]:
     fields = asdict(outcome)
     fields.pop("events")
     fields.pop("policy")
+    fields.pop("discovery")
     extra = {key: fields.pop(key) for key in RoutingEvidence.model_fields}
     contract = OutcomeV2 if isinstance(outcome.provenance, PairedEvidence) else OutcomeV1
     version = "v2" if contract is OutcomeV2 else "v1"
     data = contract.model_validate({"version": version, **fields}, context=outcome.assertion).model_dump(mode="json")
+    if outcome.discovery and (not outcome.routing or outcome.policy):
+        raise ValueError("Discovery cannot carry a financial recommendation")
     if outcome.routing is not None:
         data.update(RoutingEvidence.model_validate(extra).model_dump(mode="json"), version="v3")
         if outcome.policy is not None:
             data.update(version="v4", policy=outcome.policy.model_dump(mode="json"))
+        if outcome.discovery:
+            data.update(version="discovery_v1", discovery=outcome.discovery.model_dump(mode="json"))
         deserialize_outcome(data)
     return data
 
@@ -234,6 +240,14 @@ def deserialize_outcome(data: dict[str, object]) -> InvestigationOutcome:
         raise ValueError("Expected an outcome object")
     extra = {}
     policy = None
+    discovery = None
+    if data.get("version") == "discovery_v1":
+        data = data.copy()
+        raw_record = data.pop("discovery", None)
+        discovery = DiscoveryRecord.model_validate_json(json.dumps(raw_record), strict=True)
+        if discovery.model_dump(mode="json") != raw_record:
+            raise ValueError("Invalid discovery record")
+        data["version"] = "v3"
     if data.get("version") == "v4":
         data = data.copy()
         raw_policy = data.pop("policy", None)
@@ -274,11 +288,19 @@ def deserialize_outcome(data: dict[str, object]) -> InvestigationOutcome:
         amount = p.receipts[0].amount if isinstance(p, PairedEvidence) else r.purchase_obligation if r else None
         if decide(proof.assertion, stored.fallback_reason, stored.termination_reason, sources, amount) != proof.routing:
             raise ValueError("Inconsistent routing decision")
+    if discovery:
+        m = stored.metrics
+        if (stored.reconciliation or stored.termination_reason != "fallback"
+                or discovery.reason != stored.fallback_reason or m.logical_calls > 2
+                or m.api_attempts > MAX_ATTEMPTS or m.tool_executions > MAX_OPERATIONS
+                or m.tool_executions < len(discovery.operations) + 2 * discovery.checked_payment
+                or (discovery.reason == "discovery_urgent") != (proof.assertion == "denied")):
+            raise ValueError("Invalid discovery state")
     e = stored.explanation
     outcome = InvestigationOutcome(
         stored.result, stored.reconciliation, stored.termination_reason, stored.fallback_reason,
         stored.metrics, Explanation(e.text, e.source, e.facts, e.assessment, e.failure), stored.provenance,
-        events=policy.events if policy else (), policy=policy, **extra,
+        events=policy.events if policy else (), policy=policy, discovery=discovery, **extra,
     )
     if policy:
         validate_policy(outcome, policy)

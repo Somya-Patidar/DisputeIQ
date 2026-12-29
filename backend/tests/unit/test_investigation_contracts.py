@@ -129,3 +129,27 @@ def test_display_masks_split_credentials_across_submitted_fields_without_mutatio
     assert view.receipts[0].merchant_name == "Shop [redacted]"
     assert view.receipts[0].order_reference == "[redacted]"
     assert complaint.model_dump(mode="json") == original
+
+
+@pytest.mark.parametrize("fields", [
+    {"clues": {"amount": 3.1}}, {"clues": {"promised_amount": "3.123"}},
+    {"clues": {"purchase_date": 0}}, {"clues": {"purchase_date": "2026-02-02"}},
+    {"clues": {"card_id": str(UUID(int=7))}}, {"clues": {"refund_reference": " "}},
+    {"observations": [{"kind": "timeout", "source": "bank", "observed_at": LOCAL}]},
+    {"observations": [{"kind": "timeout", "source": "merchant", "observed_at": LOCAL + timedelta(seconds=1)}]},
+    {"observations": [{"kind": "cancelled", "source": "customer", "observed_at": "2026-01-01T12:00:00"}]},
+])
+def test_invalid_discovery_inputs(fields):
+    with pytest.raises(ValidationError):
+        InvestigationInput(context=InvestigationContext(**CONTEXT), complaint=Complaint(text="Help", **fields))
+
+
+def test_submitted_evidence_preserves_origin_and_money():
+    case = InvestigationInput(context=InvestigationContext(**CONTEXT), complaint=Complaint(
+        text="Waiting", clues={"promised_amount": "12.30", "purchase_date": "2026-02-01"},
+        observations=[{"kind": kind, "source": "merchant", "observed_at": LOCAL}
+                      for kind in ("returned", "refund_promised", "refund_initiated")],
+    ))
+    data = case.model_dump(mode="json")
+    assert data["complaint"]["clues"]["promised_amount"] == "12.30"
+    assert InvestigationInput.model_validate(data) == case

@@ -35,7 +35,7 @@ REF = {"transaction_ref": "txn_1"}
 
 
 def test_declarations() -> None:
-    assert [tool["name"] for tool in TOOLS] == [SEARCH, PAYMENT, DISPUTES]
+    assert [tool["name"] for tool in TOOLS] == [SEARCH, "trace_refund_reference", PAYMENT, DISPUTES]
     for tool in TOOLS:
         assert tool["type"] == "function"
         schema = tool["parameters"]
@@ -45,6 +45,8 @@ def test_declarations() -> None:
                 "merchant_name", "amount", "merchant_order_reference", "start_at", "end_at",
             }
             assert schema["properties"]["amount"]["type"] == "string"
+        elif tool["name"] == "trace_refund_reference":
+            assert schema["required"] == ["refund_ref"]
         else:
             assert set(schema["properties"]) == {"transaction_ref"}
             assert schema["required"] == ["transaction_ref"]
