@@ -8,6 +8,7 @@ from pydantic import ValidationError
 from app.investigations.contracts import (
     Complaint, InvestigationContext, InvestigationInput, InvestigationResult, Receipt,
 )
+from app.investigations.projection import ComplaintContext
 
 LOCAL = datetime(2026, 2, 1, 9, tzinfo=timezone(timedelta(hours=5, minutes=30)))
 CONTEXT = dict(customer_id=UUID(int=1), employee_id=UUID(int=2), effective_at=LOCAL)
@@ -108,3 +109,23 @@ def test_unknown_and_zero_are_distinct() -> None:
     }
     with pytest.raises(ValidationError):
         InvestigationResult(status="resolved", outstanding_excess="-0.01")
+
+
+def test_display_preserves_amount_time_and_ordinary_order_reference() -> None:
+    text = "OTP not received. INR 672.63 2026-01-10 12:45 IST. Total INR 123456789012.34"
+    receipt = Receipt(**{**RECEIPT, "merchant_name": "Pin Plaza", "order_reference": "ORD-123456789012"})
+    complaint = Complaint(text=text, receipts=(receipt,))
+    view = ComplaintContext.submitted(UUID(int=1), complaint)
+    assert view.complaint_text == text
+    assert view.receipts[0].model_dump(mode="json") == receipt.model_dump(mode="json")
+
+
+def test_display_masks_split_credentials_across_submitted_fields_without_mutation() -> None:
+    receipt = Receipt(**{**RECEIPT, "merchant_name": "Shop PIN: 0 0 0 0", "order_reference": "OTP 00-00-00"})
+    complaint = Complaint(text="token: Bearer example and " + " ".join(["0000"] * 4), receipts=(receipt,))
+    original = complaint.model_dump(mode="json")
+    view = ComplaintContext.submitted(UUID(int=1), complaint)
+    assert view.complaint_text == "[redacted] and [redacted]"
+    assert view.receipts[0].merchant_name == "Shop [redacted]"
+    assert view.receipts[0].order_reference == "[redacted]"
+    assert complaint.model_dump(mode="json") == original

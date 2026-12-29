@@ -8,7 +8,7 @@ DisputeIQ is a simulated tool for issuing-bank employees investigating domestic 
 
 | Component | Implemented and verified |
 | --- | --- |
-| Frontend | A responsive React and TypeScript workspace for customer selection, C1 submission and saved results. UI.1 and UI.2 browser verification used mocked API responses. |
+| Frontend | A responsive React and TypeScript workspace for customer selection, C1 submission and saved results. UI.3 browser acceptance used the Vite proxy, FastAPI and isolated PostgreSQL with mocked Gemini and a fixture policy search. |
 | Backend | FastAPI lists customers, runs and persists investigations, and reloads saved results. `GET /health` remains independent of database and provider configuration. |
 | Database | SQLAlchemy and Psycopg 3 provide pooled PostgreSQL connections. Opt-in tests verify the development database, application role, pgvector and connection release. |
 | Banking models | Ten SQLAlchemy mappings and an initial Alembic migration. PostgreSQL constraints, runtime permissions and a migration round-trip were verified on `disputeiq_test`. A separate investigation mapping and migration were verified on `disputeiq_test` at `bad661726a74`. |
@@ -50,7 +50,7 @@ Customer selection loads one page at a time and requires the configured backend.
 
 **Run investigation creates a saved record and can call Gemini.** Open investigation accepts a UUID. A saved link uses `/#/investigations/<uuid>`. Reopening or refreshing reads the saved status. If submission is uncertain, check the returned ID before considering a new submission. A completed execution can leave a complaint unresolved.
 
-Select an assessment reference to inspect its banking evidence. Expand policy references for guidance paraphrases and source details. Earlier investigations may lack routing or policy guidance. The result API returns evidence summaries and omits customer identity, original complaint inputs and individual transaction records. Employee recommendations do not execute actions.
+Select an assessment reference to inspect its banking evidence. Expand policy references for guidance paraphrases and source details. Earlier investigations may lack routing or policy guidance. Expand Complaint context for the submitted information. Banking evidence expands where there are linked events or assessment relationships. Employee recommendations do not execute actions.
 
 From `frontend/`, run `npm run typecheck`, `npm run lint`, `npm run build` and `node --test tests/*.test.mjs` with Node 24. The Node tests mock fetch and require no database or provider credentials.
 
@@ -263,6 +263,10 @@ Use only the local synthetic environment. A fixed simulated employee can access 
 A normal POST **writes to the configured database and can call Gemini** when a key is configured. Use the restricted runtime login at revision `e493a27b19df`. Each POST creates a new case. Read the returned `Location` to check state instead of repeating a submission. A 201 response can include a controlled fallback or an indeterminate finding. Execution completion leaves the complaint unresolved. Monetary strings preserve exact INR amounts and JSON null means unknown.
 
 The complaint accepts an optional `payment_recognition` value of `recognized`, `unrecognized` or `unsure`. New completed investigations include `routing.action`, an employee instruction and the statuses of relevant duplicate disputes. Historical V1 and V2 investigations return `routing: null`. Financial balances remain in `result`.
+
+POST and GET return the same read-only `context` projection from the saved row, including for running and failed cases. It contains `customer_id`, `complaint_text`, nullable `payment_recognition` and `receipts[]` with `merchant_name`, `order_reference`, `issued_at`, `amount` and `currency`. These are submitted details. No customer name was snapshotted. Common credential patterns and card-like numbers are masked for display. Use synthetic inputs only and never submit secrets.
+
+Banking `citations[].events[]` expose `kind`, `amount`, `occurred_at`, nullable `status`, `merchant_name` and `order_reference` from saved citation sources. Debit, reversal and refund events use posting time. Paired snapshots can also include authorization request and release initiation times on the hold citation, with statuses as of the cutoff. Single-payment postings lack banking merchant and order metadata. The same posting may support both its category and the balance. Do not total events across citations. An empty list means there are no projected details for that citation. GET does not consult current banking records.
 
 Invalid requests return 422 and missing or inaccessible records return 404. A persisted execution failure returns 500 with a case ID and controlled failure code. Storage failures return 503. If an ID is available, check it with GET. An interrupted write can leave a running case that needs manual review.
 

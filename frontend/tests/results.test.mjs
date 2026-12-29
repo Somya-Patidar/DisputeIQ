@@ -134,8 +134,55 @@ test('indeterminate amounts remain provisional and unfinished executions omit fi
   assert.match(html, /₹0.00/)
   assert.match(html, /Outstanding excess<\/dt><dd>Unknown/)
   for (const execution_status of ['running', 'failed']) {
-    const page = render({ execution_status, result: null, assessment: null, citations: [] })
+    const page = render({ execution_status, result: null, assessment: null, citations: [],
+      context: { customer_id: saved.id, complaint_text: 'Saved input', payment_recognition: null, receipts: [] },
+    })
+    assert.match(page, /Saved input/)
     assert.doesNotMatch(page, /Financial finding|Recommended next step/)
     assert.match(page, execution_status === 'running' ? /in progress/ : /Investigation failed/)
+  }
+})
+
+test('submitted context is escaped and separate from saved bank events', () => {
+  const context = {
+    customer_id: '00000000-0000-4000-8000-000000000002', complaint_text: 'Check <two> debits',
+    payment_recognition: 'recognized', receipts: [{
+      merchant_name: 'Submitted shop', order_reference: 'ORDER-1', amount: '19.55',
+      currency: 'INR', issued_at: '2026-01-10T04:30:00Z',
+    }],
+  }
+  const event = { kind: 'debit', status: 'POSTED', amount: '19.55', occurred_at: '2026-01-10T05:30:00Z',
+    merchant_name: null, order_reference: null }
+  const html = render({ context, citations: [{ ...debit, events: [event, event] }] })
+  const [submitted, evidence] = html.split('Banking evidence')
+  for (const text of ['<details class="complaint-context">', context.customer_id, 'Check &lt;two&gt; debits',
+    'Recognized', 'Submitted shop', 'ORDER-1', '₹19.55', '10:00:00']) assert.ok(submitted.includes(text))
+  assert.doesNotMatch(evidence, /Submitted shop|ORDER-1/)
+  assert.equal(evidence.match(/Debit · ₹19.55/g).length, 2)
+  assert.match(evidence, /11:00:00/)
+  assert.match(evidence, /Assessment · Two posted debits · supported/)
+  assert.doesNotMatch(evidence, /Recorded in the available evidence|Highlighted in the assessment/)
+})
+
+test('missing context, unspecified recognition and rows without drill-down stay distinct', () => {
+  assert.doesNotMatch(render({ context: null }), /Complaint context/)
+  const html = render({
+    context: { customer_id: saved.id, complaint_text: 'Help', payment_recognition: null, receipts: [] },
+    assessment: null, citations: [{ ...debit, events: [] }],
+  })
+  assert.match(html, /Not specified/)
+  assert.match(html, /No receipts submitted/)
+  assert.doesNotMatch(html, /<details class="fact"/)
+  assert.match(html, /static-fact/)
+})
+
+test('paired authorization events preserve a nullable status and original merchant association', () => {
+  const html = render({ assessment: null, citations: [{
+    ref: 'fact_7_123456789abc', kind: 'hold', basis: 'uncertain', text: 'Hold unverified.',
+    events: [{ kind: 'authorization', amount: '19.55', status: null, occurred_at: '2026-01-10T05:30:00Z',
+      merchant_name: 'Test merchant', order_reference: 'ORDER-2' }],
+  }] })
+  for (const text of ['Authorization request', 'Test merchant', 'ORDER-2', 'Status unknown']) {
+    assert.ok(html.includes(text))
   }
 })

@@ -2,6 +2,7 @@ import { useState } from 'react'
 import type { Investigation } from '@/lib/api'
 import { financialSummary, guidance, ist } from '@/lib/results'
 import { Card } from '@/components/ui/card'
+import { ComplaintContext } from './ComplaintContext'
 import { Evidence } from './Evidence'
 import { NextStep, PolicyReferences } from './Guidance'
 import { Icon } from './Icon'
@@ -77,7 +78,10 @@ export function Result(props: Props) {
   const { urgent } = guidance(view)
   return <article className="case">
     <InvestigationHeader {...props} />
-    {view.execution_status !== 'completed' ? <Incomplete view={view} /> :
+    {view.execution_status !== 'completed' ? <>
+      <Incomplete view={view} />
+      {view.context && <Card className="panel mt-4"><ComplaintContext context={view.context} /></Card>}
+    </> :
       <div className={'result-layout' + (urgent ? ' urgent' : '')}>
         {urgent && <NextStep view={view} />}
         <Finding view={view} />

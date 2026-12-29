@@ -43,7 +43,22 @@ export interface Policy {
     | 'invalid_recommendation' | 'incomplete_evidence' | 'assessment_failed' | null
 }
 
+export interface BankingEvent {
+  kind: 'debit' | 'reversal' | 'refund' | 'authorization' | 'release'
+  amount: string
+  occurred_at: string
+  status: string | null
+  merchant_name: string | null
+  order_reference: string | null
+}
+
 export interface Investigation {
+  context?: {
+    customer_id: string
+    complaint_text: string
+    payment_recognition: Recognition | null
+    receipts: Receipt[]
+  } | null
   id: string
   execution_status: 'running' | 'completed' | 'failed'
   effective_at: string
@@ -61,7 +76,7 @@ export interface Investigation {
   termination_reason?: 'determined' | 'indeterminate' | 'fallback' | null
   explanation?: string | null
   explanation_source?: 'assessment' | 'fallback' | 'deterministic' | null
-  citations: { ref: string; kind: string; basis: string; text: string }[]
+  citations: { ref: string; kind: string; basis: string; text: string; events?: BankingEvent[] }[]
   assessment?: {
     claims: {
       topic: Topic
@@ -107,9 +122,24 @@ function strings(values: unknown): values is string[] {
   return Array.isArray(values) && values.every(value => typeof value === 'string')
 }
 
+function readableContext(context: Investigation['context']): boolean {
+  if (context == null) return true
+  return isId(context.customer_id) && typeof context.complaint_text === 'string'
+    && (context.payment_recognition === null || ['recognized', 'unrecognized', 'unsure'].includes(context.payment_recognition))
+    && Array.isArray(context.receipts) && context.receipts.every(r => r && r.currency === 'INR'
+      && strings([r.merchant_name, r.order_reference, r.issued_at, r.amount]) && money(r.amount))
+}
+
+function readableEvents(events?: BankingEvent[]): boolean {
+  return events === undefined || (Array.isArray(events) && events.every(e => e
+    && ['debit', 'reversal', 'refund', 'authorization', 'release'].includes(e.kind)
+    && strings([e.amount, e.occurred_at]) && money(e.amount)
+    && [e.status, e.merchant_name, e.order_reference].every(v => v === null || typeof v === 'string')))
+}
+
 function readableEvidence({ citations, assessment, routing, policy }: Investigation): boolean {
   return (citations === undefined || (Array.isArray(citations) && citations.every(item =>
-    item && strings([item.ref, item.kind, item.basis, item.text]))))
+    item && strings([item.ref, item.kind, item.basis, item.text]) && readableEvents(item.events))))
     && (!assessment || (strings(assessment.findings) && strings(assessment.concerns)
       && Array.isArray(assessment.claims) && assessment.claims.every(claim =>
         claim && strings([claim.topic, claim.verdict]) && strings(claim.evidence))))
@@ -128,7 +158,7 @@ function readable(view: Investigation): boolean {
     && (view.execution_status !== 'completed' || !!result)
     && (!result || (['resolved', 'unresolved'].includes(result.status)
       && money(result.net_deduction) && money(result.outstanding_excess)))
-    && money(view.outstanding_hold) && readableEvidence(view)
+    && money(view.outstanding_hold) && readableEvidence(view) && readableContext(view.context)
     && (!routing || (typeof routing.instruction === 'string'
       && ['clarify', 'urgent_review', 'manual_review', 'financial_review', 'existing_dispute'].includes(routing.action)))
     && (!policy || (typeof policy.next_step === 'string' && typeof policy.finding === 'string'))

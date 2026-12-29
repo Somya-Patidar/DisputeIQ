@@ -170,3 +170,23 @@
   .urgent .guidance { display: flex; }
   .evidence-title { flex-wrap: wrap; }
 }
+
+.complaint-context { border-bottom: 1px solid var(--line); }
+.complaint-context summary { padding: 16px var(--pad); gap: 9px; font-size: 15px; }
+.complaint-context summary svg:first-child { color: var(--primary); }
+.complaint-context > div { padding: 0 var(--pad) 18px; color: #39507a; font-size: 13px; }
+.complaint-context h3 { margin-bottom: 5px; font-weight: 600; }
+.complaint-context dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 5px 14px; margin: 14px 0; }
+.complaint-context dd { color: var(--foreground); }
+.saved-receipt, .fact-detail li {
+  border-top: 1px solid var(--line);
+  padding-block: 10px;
+  font-variant-numeric: tabular-nums;
+}
+.saved-receipt strong, .fact-detail strong { color: var(--foreground); }
+.static-fact { display: flex; align-items: center; gap: 14px; padding: 14px var(--pad); }
+@media (max-width: 600px) {
+  .static-fact { gap: 9px; }
+  .complaint-context dl { grid-template-columns: 1fr; gap: 2px; }
+  .complaint-context dd { margin-bottom: 6px; }
+}

@@ -15,7 +15,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from app.config import LLMSettings
 from app.db.base import Base
-from app.db.models import SORTED_BANKING_TABLES, Investigation, Transaction
+from app.db.models import SORTED_BANKING_TABLES, Customer, Investigation, Transaction
 from app.db.session import get_engine
 from app.investigations import service
 from app.investigations.contracts import Complaint, InvestigationInput
@@ -250,7 +250,26 @@ def test_offline_development_case(client, runtime, development, payload, provide
     restored = deserialize_outcome(row["outcome"])
     assert row["net_deduction"] == restored.result.net_deduction == Decimal("672.63")
     assert row["outstanding_excess"] == restored.result.outstanding_excess == Decimal("0.00")
-    for value in (case.context.employee_id, *[getattr(r, c.name) for r in rows for c in r.__table__.primary_key],
+    assert view["context"] == {
+        "customer_id": payload["customer_id"], "complaint_text": case.complaint.text,
+        "payment_recognition": None, "receipts": payload["complaint"]["receipts"],
+    }
+    assert rows[0].full_name not in response.text
+    assert response.text.count(payload["customer_id"]) == 1
+    events = {c["kind"]: c["events"] for c in view["citations"]}
+    assert [e["kind"] for e in events["debits"]] == ["debit", "debit"]
+    assert [e["kind"] for e in events["reversal"]] == ["reversal"]
+    assert events["refund"] == events["dispute"] == events["receipt"] == []
+    assert len(events["balance"]) == 3
+    for item in events["balance"]:
+        assert set(item) == {"kind", "amount", "occurred_at", "status", "merchant_name", "order_reference"}
+        assert item["merchant_name"] is item["order_reference"] is None
+        assert item["amount"] == "672.63" and item["status"] == "POSTED"
+    assert [e["occurred_at"] for e in events["balance"]] == [
+        e["posted_at"] for e in row["outcome"]["provenance"]["postings"]
+    ]
+    for value in (case.context.employee_id, *[getattr(r, c.name) for r in rows
+                                             if not isinstance(r, Customer) for c in r.__table__.primary_key],
                   "provenance", "reconciliation", "private_call", "private_key", "metrics", "complaint\":"):
         assert str(value) not in response.text
     with pytest.raises(service.PersistenceError):
@@ -330,6 +349,63 @@ def test_invalid_input(client, payload, runtime, provider):
     assert client.post("/investigations", json={**payload, "customer_id": str(uuid4())}).status_code == 404
     with runtime.connect() as db:
         assert db.scalar(select(func.count()).select_from(TABLE)) == 0
+    provider.assert_not_called()
+
+
+def test_context_is_scoped_and_minimized(client, runtime, payload, provider):
+    # A second customer with no cards must never inherit the first customer's input or evidence.
+    first = client.post("/investigations", json=payload)
+    assert first.status_code == 201
+    other = uuid4()
+    with guarded_connection(MIGRATOR, test=True) as owner:
+        owner.execute(Customer.__table__.insert().values(
+            customer_id=other, full_name="Second customer", created_at=M2_SNAPSHOT))
+        owner.commit()
+        try:
+            response = client.post("/investigations", json={
+                "customer_id": str(other),
+                "complaint": {"text": "Please check CVV: secret and PIN is hidden", "payment_recognition": "unsure"},
+            })
+            assert response.status_code == 201
+            assert response.json()["context"] == {
+                "customer_id": str(other), "complaint_text": "Please check [redacted] and [redacted]",
+                "receipts": [], "payment_recognition": "unsure",
+            }
+            assert response.json()["citations"] == []
+            assert payload["customer_id"] not in response.text
+            assert "secret" not in response.text and "hidden" not in response.text
+            assert client.get(response.headers["location"]).json() == response.json()
+            assert client.get(first.headers["location"]).json() == first.json()
+            assert provider.call_count == 3
+        finally:
+            verify_identity(owner, MIGRATOR, test=True)
+            owner.execute(TABLE.delete().where(TABLE.c.customer_id == other))
+            owner.execute(Customer.__table__.delete().where(Customer.customer_id == other))
+            owner.commit()
+
+
+def test_saved_context_masks_sensitive_input_and_rejects_extra_fields(client, runtime, payload, provider):
+    receipt = payload["complaint"]["receipts"][0]
+    digits = "9876" * 4
+    complaint = {"text": "Please check " + digits, "receipts": [
+        {**receipt, "order_reference": "OTP is: private", "merchant_name": "Shop CVV=private"},
+    ]}
+    with runtime.begin() as db:
+        key = db.scalar(TABLE.insert().values(
+            customer_id=UUID(payload["customer_id"]), employee_id=EMPLOYEE_ID, effective_at=M2_SNAPSHOT,
+            complaint=complaint,
+        ).returning(TABLE.c.id))
+    response = client.get(f"/investigations/{key}")
+    assert response.status_code == 200 and digits not in response.text and "private" not in response.text
+    assert response.json()["context"]["complaint_text"] == "Please check [redacted]"
+    assert record(runtime)["complaint"] == complaint
+    with runtime.begin() as db:
+        invalid = db.scalar(TABLE.insert().values(
+            customer_id=UUID(payload["customer_id"]), employee_id=EMPLOYEE_ID, effective_at=M2_SNAPSHOT,
+            complaint={**complaint, "unexpected": "private"},
+        ).returning(TABLE.c.id))
+    error = client.get(f"/investigations/{invalid}")
+    assert error.status_code == 503 and "private" not in error.text
     provider.assert_not_called()
 
 
@@ -441,7 +517,11 @@ def test_duplicate_development(client, payload, runtime, provider, development, 
         gross, reversal, refund,
     )
     assert r.purchase_obligation == (2 * price if scenario == "S3" else price)
+    assert body["context"]["receipts"] == payload["complaint"]["receipts"]
+    events = {c["kind"]: c["events"] for c in body["citations"]}
     if scenario == "S1":
+        assert {item["kind"] for item in events["hold"]} >= {"authorization"}
+        assert all(item["merchant_name"] for item in events["debits"])
         assert body["outstanding_hold"] == str(price)
     elif "payments" in row["outcome"]["provenance"]:
         assert body["outstanding_hold"] == "0.00"
@@ -450,6 +530,8 @@ def test_duplicate_development(client, payload, runtime, provider, development, 
     if scenario == "S5":
         assert "fully offset by a refund" in body["explanation"]
     sources = {c["kind"]: resolve_citation(out, c["ref"]) for c in body["citations"]}
+    for kind in ("debits", "refund", "reversal"):
+        assert len(events[kind]) == len(sources[kind].posting_ids)
     assert len(sources["debits"].posting_ids) == (1 if scenario == "S1" else 2)
     assert len(sources["refund"].posting_ids) == int(scenario == "S5")
     assert len(sources["reversal"].posting_ids) == int(scenario == "S4")
@@ -525,9 +607,23 @@ def test_read_historical_without_policy_replay(client, runtime, payload, provide
             del stored[field]
     with runtime.begin() as db:
         db.execute(TABLE.update().where(TABLE.c.id == record_v4["id"]).values(outcome=stored))
-    historical = client.get(response.headers["location"])
+    statements = []
+
+    def capture(conn, cursor, statement, parameters, context, many):
+        statements.append(statement)
+
+    event.listen(runtime, "before_cursor_execute", capture)
+    try:
+        historical = client.get(response.headers["location"])
+    finally:
+        event.remove(runtime, "before_cursor_execute", capture)
+    # Apart from the fixture's database identity guard, GET reads the saved investigation alone.
+    reads = [sql for sql in statements if "current_database()" not in sql]
+    assert len(reads) == 1 and "FROM investigations" in reads[0]
     assert historical.status_code == 200 and historical.json()["policy"] is None
     assert historical.json()["result"] == response.json()["result"]
+    assert historical.json()["context"] == response.json()["context"]
+    assert historical.json()["citations"] == response.json()["citations"]
     assert historical.json()["explanation"] == response.json()["explanation"]
     assert calls == provider.call_count
     policy_search.search.assert_not_called()
