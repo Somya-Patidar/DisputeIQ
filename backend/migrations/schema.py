@@ -10,6 +10,8 @@ from migrations.database import MIGRATOR
 BANKING_REVISION = "716314628ebb"
 INVESTIGATION_REVISION = "bad661726a74"
 POLICY_REVISION = "e493a27b19df"
+APPROVAL_REVISION = "af52c7ea1012"
+CHECKPOINT_TABLES = {"checkpoints", "checkpoint_migrations", "checkpoint_blobs", "checkpoint_writes"}
 ACTION_REVISION = "7be19f04c2ad"
 ACTION_TABLES = {"action_proposals", "action_decisions", "action_audit_events",
                  "dispute_registrations", "registered_payments"}
@@ -31,6 +33,7 @@ def check_test_schema(connection: Connection, *, downgrade: bool) -> None:
     expected = {
         (): set(),
         (BANKING_REVISION,): set(BANKING_TABLES),
+        (APPROVAL_REVISION,): set(Base.metadata.tables) | CHECKPOINT_TABLES,
         (ACTION_REVISION,): set(BANKING_TABLES) | {"investigations"} | POLICY_TABLES | ACTION_TABLES,
         (POLICY_REVISION,): set(BANKING_TABLES) | {"investigations"} | POLICY_TABLES,
         (INVESTIGATION_REVISION,): set(BANKING_TABLES) | {"investigations"},
@@ -43,6 +46,12 @@ def check_test_schema(connection: Connection, *, downgrade: bool) -> None:
         raise CommandError("No installed test revision to downgrade.")
 
     # Hold the locks through the DDL, including on tables retained by a partial downgrade.
+    for name in sorted(expected & CHECKPOINT_TABLES):
+        connection.exec_driver_sql(f"LOCK TABLE public.{name} IN ACCESS EXCLUSIVE MODE NOWAIT")
+        if name != "checkpoint_migrations" and connection.exec_driver_sql(
+            f"SELECT 1 FROM public.{name} LIMIT 1"
+        ).first():
+            raise CommandError("Refusing to downgrade stored checkpoints.")
     for table in Base.metadata.sorted_tables:
         if table.name not in expected:
             continue

@@ -1,3 +1,4 @@
+import { RegistrationPanel } from './RegistrationPanel'
 import type { Investigation, Policy } from '@/lib/api'
 import { guidance, policyLabel, type Provision } from '@/lib/results'
 import { Card } from '@/components/ui/card'
@@ -60,6 +61,7 @@ export function NextStep({ view }: { view: Investigation }) {
       <h2>{route ?? 'No saved instruction'}</h2>
       {instruction && <p>{instruction}</p>}
     </div>
+    {!urgent && routing?.action !== 'clarify' && <RegistrationPanel view={view} />}
     {!!statuses.length && <section className="disputes">
       <h3>Existing duplicate disputes</h3>
       <div className="flex flex-wrap gap-2">

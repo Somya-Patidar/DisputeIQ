@@ -58,7 +58,8 @@ def test_investigation_mapping() -> None:
 
 def test_revision_chain() -> None:
     scripts = ScriptDirectory(str(Path(__file__).resolve().parents[2] / "migrations"))
-    assert scripts.get_heads() == ["7be19f04c2ad"]
+    assert scripts.get_heads() == ["af52c7ea1012"]
+    assert scripts.get_revision("af52c7ea1012").down_revision == "7be19f04c2ad"
     assert scripts.get_revision("7be19f04c2ad").down_revision == "e493a27b19df"
     assert scripts.get_revision("e493a27b19df").down_revision == "bad661726a74"
     assert scripts.get_revision("bad661726a74").down_revision == "716314628ebb"

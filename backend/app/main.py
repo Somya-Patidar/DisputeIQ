@@ -8,6 +8,8 @@ from pydantic import BaseModel, ValidationError
 from sqlalchemy import Engine
 from sqlalchemy.exc import SQLAlchemyError
 
+from app.actions import business, workflow
+from app.actions.contracts import Action, Conflict, Decision, Event, Unavailable
 from app.db.session import get_engine
 from app.investigations import service
 from app.investigations.contracts import Complaint
@@ -37,6 +39,7 @@ async def not_found(request: Request, error: Exception) -> JSONResponse:
     return JSONResponse({"detail": "Record not found."}, status_code=404)
 
 
+@app.exception_handler(Unavailable)
 @app.exception_handler(SQLAlchemyError)
 @app.exception_handler(ValidationError)
 @app.exception_handler(service.PersistenceError)
@@ -70,3 +73,23 @@ def investigate(body: InvestigationRequest, db: Database, response: Response) ->
 @app.get("/investigations/{id}")
 def investigation(id: UUID, db: Database) -> service.InvestigationView:
     return service.get_investigation(db, id)
+
+
+@app.exception_handler(Conflict)
+async def conflict(request: Request, error: Conflict) -> JSONResponse:
+    return JSONResponse({"detail": "Action is stale or conflicts with the saved state."}, status_code=409)
+
+
+@app.post("/actions/{id}/decision")
+def decision(id: UUID, body: Decision, db: Database) -> Action:
+    return workflow.decision(db, id, body)
+
+
+@app.post("/investigations/{id}/run")
+def recover(id: UUID, db: Database) -> Action | None:
+    return workflow.run(db, id)
+
+
+@app.get("/investigations/{id}/timeline")
+def timeline(id: UUID, db: Database) -> list[Event]:
+    return business.timeline(db, id)

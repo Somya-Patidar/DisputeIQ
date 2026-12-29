@@ -12,7 +12,7 @@ from app.config import Settings
 from app.db.models import SORTED_BANKING_TABLES
 from migrations.database import APP, MIGRATOR, DatabaseGuardError, MigrationSettings, verify_identity
 from migrations.schema import (
-    ACTION_REVISION, ACTION_TABLES, BANKING_REVISION, INVESTIGATION_REVISION, POLICY_REVISION, POLICY_TABLES,
+    APPROVAL_REVISION, CHECKPOINT_TABLES, ACTION_REVISION, ACTION_TABLES, BANKING_REVISION, INVESTIGATION_REVISION, POLICY_REVISION, POLICY_TABLES,
 )
 
 from .dataset import Dataset, generate_dataset
@@ -99,6 +99,10 @@ def _guard(db: Connection, role: str, *, test: bool) -> None:
             expected = ACTION_REVISION
             if any(owners.get(name) != MIGRATOR for name in ACTION_TABLES):
                 raise DatabaseGuardError("Missing operational tables or unexpected owner.")
+        if test or CHECKPOINT_TABLES.intersection(owners):
+            if expected != ACTION_REVISION or any(owners.get(name) != MIGRATOR for name in CHECKPOINT_TABLES):
+                raise DatabaseGuardError("Missing action or checkpoint tables or unexpected owner.")
+            expected = APPROVAL_REVISION
         if db.exec_driver_sql("SELECT version_num FROM public.alembic_version").scalars().all() != [expected]:
             raise DatabaseGuardError("Expected revision " + expected)
         if expected != BANKING_REVISION and owners.get("investigations") != MIGRATOR:

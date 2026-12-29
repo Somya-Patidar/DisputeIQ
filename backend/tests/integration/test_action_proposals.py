@@ -31,7 +31,9 @@ events = ActionAuditEvent.__table__
 
 def submit(client, payload, recognition="recognized"):
     payload["complaint"]["payment_recognition"] = recognition
-    response = client.post("/investigations", json=payload)
+    # Exercise the internal M5.1 operation directly, before automatic initialization.
+    with patch("app.actions.business.initialize", return_value=None):
+        response = client.post("/investigations", json=payload)
     assert response.status_code == 201
     return response.json()
 

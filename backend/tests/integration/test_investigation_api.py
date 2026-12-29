@@ -10,7 +10,7 @@ from uuid import UUID, uuid4
 import pytest
 from fastapi.testclient import TestClient
 from google.genai import interactions
-from sqlalchemy import event, func, select
+from sqlalchemy import event, func, select, text
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.actions.proposals import Withheld, propose
@@ -26,7 +26,7 @@ from app.retrieval import recommend
 from app.retrieval.corpus import SOP
 from app.retrieval.search import Parent, Retrieval
 from migrations.database import APP, MIGRATOR, guarded_connection, verify_identity
-from migrations.schema import ACTION_REVISION, check_test_schema
+from migrations.schema import APPROVAL_REVISION, check_test_schema
 from scripts.generation.development_input import DEVELOPMENT_BASELINE, _project, development_input
 from scripts.generation.common import Receipt as GeneratedReceipt
 from scripts.generation.dataset import Observation, generate_dataset
@@ -88,7 +88,7 @@ def development(snapshot, request):
 
 def empty(db):
     check_test_schema(db, downgrade=False)
-    assert db.exec_driver_sql("SELECT version_num FROM public.alembic_version").scalar_one() == ACTION_REVISION
+    assert db.exec_driver_sql("SELECT version_num FROM public.alembic_version").scalar_one() == APPROVAL_REVISION
     for table in Base.metadata.tables.values():
         assert db.scalar(select(1).select_from(table).limit(1)) is None
 
@@ -122,6 +122,17 @@ def runtime(development):
         finally:
             engine.dispose()
             verify_identity(owner, MIGRATOR, test=True)
+            proposals = Base.metadata.tables["action_proposals"]
+            scope = proposals.c.investigation_id.in_(investigation_ids)
+            ids = owner.scalars(select(proposals.c.id).where(scope)).all()
+            for key in ids:
+                for name in ("checkpoint_writes", "checkpoint_blobs", "checkpoints"):
+                    owner.execute(text(f"DELETE FROM public.{name} WHERE thread_id LIKE :thread"),
+                                  {"thread": f"registration:{key}:%"})
+            for name in ("registered_payments", "dispute_registrations", "action_decisions", "action_audit_events"):
+                table = Base.metadata.tables[name]
+                owner.execute(table.delete().where(table.c.action_id.in_(ids)))
+            owner.execute(proposals.delete().where(scope))
             owner.execute(TABLE.delete().where(
                 TABLE.c.customer_id == case.context.customer_id, TABLE.c.id.in_(investigation_ids),
             ))
@@ -186,7 +197,8 @@ def provider(runtime, development, policy_search, monkeypatch):
 
     def respond(**options):
         assert not connections
-        assert record(runtime)["execution_status"] == "running"
+        with runtime.connect() as db:
+            assert db.scalars(select(TABLE.c.id).where(TABLE.c.execution_status == "running")).one()
         if "tools" in options:
             return interactions.Interaction.model_validate({
                 "status": "requires_action", "steps": [{

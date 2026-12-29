@@ -9,6 +9,7 @@ from pydantic import BaseModel, ValidationError
 from sqlalchemy import Connection, Engine, RowMapping, func, select
 from sqlalchemy.exc import SQLAlchemyError
 
+from app.actions.contracts import Action, Unavailable
 from app.agent.finalization import Assessment
 from app.agent.graph import M2_SNAPSHOT, EvidenceProvenance, InvestigationOutcome, PairedEvidence, run_investigation
 from app.db.models import Customer, Investigation
@@ -46,6 +47,8 @@ class CustomerOption(BaseModel):
 
 class InvestigationView(BaseModel):
     id: UUID
+    action: Action | None = None
+    approval_unavailable: bool = False
     context: ComplaintContext
     execution_status: Literal["running", "completed", "failed"]
     effective_at: Instant
@@ -122,9 +125,19 @@ def get_investigation(engine: Engine, investigation_id: UUID) -> InvestigationVi
     if row is None:
         raise NotFound
     try:
-        return _view(row)
+        view = _view(row)
     except (ValueError, TypeError, ArithmeticError):
         raise PersistenceError(investigation_id) from None
+
+    if row["outcome"] and row["outcome"].get("version") == "v4":
+        from app.actions.business import current
+
+        try:
+            with engine.connect() as db:
+                view.action = current(db, investigation_id)
+        except (SQLAlchemyError, Unavailable, ValueError):
+            view.approval_unavailable = True
+    return view
 
 
 def _completion_time(db: Connection, key: UUID) -> datetime:
@@ -201,7 +214,18 @@ def start_investigation(engine: Engine, customer_id: UUID, complaint: Complaint)
             failure = "invalid_outcome"
 
     try:
-        return _finish(engine, key, outcome=stored, failure=failure)
+        view = _finish(engine, key, outcome=stored, failure=failure)
     except (SQLAlchemyError, ValueError, TypeError, ArithmeticError):
         # A lost commit acknowledgement is ambiguous. Never replay or overwrite the result.
         raise PersistenceError(key) from None
+
+    if view.execution_status == "completed":
+        from app.actions import business, workflow
+
+        try:
+            view.action = business.initialize(engine, key)
+            view.action = workflow.advance(engine, view.action)
+        except Exception:
+            # The financial commit stands even when operational storage is unavailable.
+            view.approval_unavailable = True
+    return view

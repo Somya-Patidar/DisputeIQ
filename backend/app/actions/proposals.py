@@ -115,6 +115,34 @@ def propose(db: Connection, investigation_id: UUID) -> PendingProposal | Withhel
     ).with_for_update()).mappings().one_or_none()
     if row is None:
         return Withheld.NOT_VISIBLE
+    calculated = proposal_contents(db, row)
+    if isinstance(calculated, Withheld):
+        return calculated
+    scope, contents = calculated
+    digest = contents["evidence_digest"]
+    prior = db.execute(select(PROPOSALS).where(
+        PROPOSALS.c.investigation_id == investigation_id,
+    ).order_by(PROPOSALS.c.version.desc()).limit(1)).mappings().first()
+    if prior and prior["status"] != "invalidated":
+        if prior["status"] != "pending" or any(prior[k] != v for k, v in contents.items()):
+            return Withheld.STALE
+        return PendingProposal(prior["id"], investigation_id, prior["version"], prior["created_at"], scope, digest)
+    if prior and db.scalar(select(PROPOSALS.c.id).where(
+        PROPOSALS.c.investigation_id == investigation_id, PROPOSALS.c.evidence_digest == digest,
+    )):
+        return Withheld.STALE
+
+    key = uuid4()
+    version = prior["version"] + 1 if prior else 1
+    created = db.execute(PROPOSALS.insert().values(
+        id=key, version=version, **contents,
+    ).returning(PROPOSALS.c.created_at)).scalar_one()
+    db.execute(ActionAuditEvent.__table__.insert().values(action_id=key, employee_id=EMPLOYEE_ID))
+    return PendingProposal(key, investigation_id, version, created, scope, digest)
+
+
+def proposal_contents(db: Connection, row: RowMapping) -> tuple[DuplicateScope, dict] | Withheld:
+    investigation_id = row["id"]
     assessment = _assess(db, row)
     if isinstance(assessment, Withheld):
         return assessment
@@ -138,22 +166,4 @@ def propose(db: Connection, investigation_id: UUID) -> PendingProposal | Withhel
         related_transaction_id=scope.transactions[1] if len(scope.transactions) == 2 else None,
         debit_a=scope.debits[0], debit_b=scope.debits[1], evidence_digest=digest, policy_refs=refs,
     )
-    prior = db.execute(select(PROPOSALS).where(
-        PROPOSALS.c.investigation_id == investigation_id,
-    ).order_by(PROPOSALS.c.version.desc()).limit(1)).mappings().first()
-    if prior and prior["status"] != "invalidated":
-        if prior["status"] != "pending" or any(prior[k] != v for k, v in contents.items()):
-            return Withheld.STALE
-        return PendingProposal(prior["id"], investigation_id, prior["version"], prior["created_at"], scope, digest)
-    if prior and db.scalar(select(PROPOSALS.c.id).where(
-        PROPOSALS.c.investigation_id == investigation_id, PROPOSALS.c.evidence_digest == digest,
-    )):
-        return Withheld.STALE
-
-    key = uuid4()
-    version = prior["version"] + 1 if prior else 1
-    created = db.execute(PROPOSALS.insert().values(
-        id=key, version=version, **contents,
-    ).returning(PROPOSALS.c.created_at)).scalar_one()
-    db.execute(ActionAuditEvent.__table__.insert().values(action_id=key, employee_id=EMPLOYEE_ID))
-    return PendingProposal(key, investigation_id, version, created, scope, digest)
+    return scope, contents

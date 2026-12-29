@@ -16,7 +16,7 @@ from sqlalchemy.orm import Session
 from app.db.base import Base
 from app.db.models import Customer, Investigation
 from migrations.database import APP, MIGRATOR, guarded_connection, verify_identity
-from migrations.schema import ACTION_REVISION, check_test_schema
+from migrations.schema import APPROVAL_REVISION, CHECKPOINT_TABLES, check_test_schema
 from scripts.generation import load
 
 pytestmark = [pytest.mark.integration, pytest.mark.banking]
@@ -33,7 +33,7 @@ LARGE = Decimal("1999999999999.98")
 
 def verify_empty(db: Connection) -> None:
     check_test_schema(db, downgrade=False)
-    assert db.exec_driver_sql("SELECT version_num FROM public.alembic_version").scalar_one() == ACTION_REVISION
+    assert db.exec_driver_sql("SELECT version_num FROM public.alembic_version").scalar_one() == APPROVAL_REVISION
     for table in Base.metadata.tables.values():
         assert db.scalar(select(1).select_from(table).limit(1)) is None
 
@@ -49,7 +49,11 @@ def db() -> Iterator[Connection]:
 def test_migrated_schema_matches_defaults() -> None:
     with guarded_connection(MIGRATOR, test=True) as conn:
         verify_empty(conn)
-        context = MigrationContext.configure(conn, opts={"compare_server_default": True})
+        # The adapter's four tables are versioned by Alembic outside ORM metadata.
+        context = MigrationContext.configure(conn, opts={
+            "compare_server_default": True,
+            "include_name": lambda name, kind, parents: kind != "table" or name not in CHECKPOINT_TABLES,
+        })
         assert compare_metadata(context, Base.metadata) == []
 
 

@@ -13,12 +13,12 @@ from sqlalchemy.exc import IntegrityError, ProgrammingError
 
 from app.db import models
 from app.db.base import Base
-from migrations.schema import ACTION_REVISION
+from migrations.schema import APPROVAL_REVISION, CHECKPOINT_TABLES
 from migrations.database import APP, MIGRATOR, DatabaseGuardError, guarded_connection
 
 pytestmark = [pytest.mark.integration, pytest.mark.banking]
 TABLES = models.BANKING_TABLES
-REVISION = ACTION_REVISION
+REVISION = APPROVAL_REVISION
 
 
 @contextmanager
@@ -45,7 +45,7 @@ def test_catalog(migrator: Connection) -> None:
         SELECT tablename, tableowner FROM pg_tables WHERE schemaname = 'public'
     """)).all())
     assert owners.pop("alembic_version") == MIGRATOR
-    assert set(owners) == set(Base.metadata.tables)
+    assert set(owners) == set(Base.metadata.tables) | CHECKPOINT_TABLES
     assert set(TABLES) == set(ROWS) and len(TABLES) == 10
     banking = {"names": list(TABLES)}
     assert set(owners.values()) == {MIGRATOR}

@@ -94,7 +94,7 @@ class ActionAuditEvent(Base):
     __table_args__ = (
         ForeignKeyConstraint(["action_id", "employee_id"], ["action_proposals.id", "action_proposals.employee_id"]),
         Index(None, "action_id", "created_at"),
-        CheckConstraint("event IN ('proposed','approved','rejected','executed','invalidated','failed')",
+        CheckConstraint("event IN ('recovered','proposed','approved','rejected','executed','invalidated','failed')",
                         name="event"),
     )
 

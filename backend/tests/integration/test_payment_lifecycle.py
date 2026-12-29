@@ -15,7 +15,7 @@ from app.db.models import (
     Refund, Reversal, Transaction,
 )
 from app.investigations.contracts import InvestigationContext
-from migrations.schema import ACTION_REVISION
+from migrations.schema import APPROVAL_REVISION
 from migrations.database import APP, MIGRATOR, guarded_connection
 
 pytestmark = [pytest.mark.integration, pytest.mark.banking]
@@ -39,7 +39,7 @@ def context(minutes: int = 20) -> InvestigationContext:
 def db() -> Iterator[Connection]:
     with guarded_connection(MIGRATOR, test=True) as conn:
         assert conn.scalars(text("SELECT version_num FROM public.alembic_version")).all() == [
-            ACTION_REVISION
+            APPROVAL_REVISION
         ]
         for table in Base.metadata.tables.values():
             assert conn.scalar(select(1).select_from(table).limit(1)) is None
