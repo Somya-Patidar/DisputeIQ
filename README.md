@@ -131,9 +131,9 @@ python -m alembic -x target=test check
 python -W error -m pytest -q -m banking
 ```
 
-Expect `e493a27b19df (head)`. The tests require empty tables and exclusive use of the test database. Most fixtures roll back. To exercise a real runtime insert across two separate logins, the ORM permission test commits one synthetic customer with a fresh UUID, rolls back the investigation rows and removes only its own customer in cleanup. The API acceptance tests also commit a development-only fixture and investigations across real connections and remove their fixture records on exit. Inspect the test database if the process is interrupted. Pytest never runs migrations.
+Expect `7be19f04c2ad (head)`. The tests require empty tables and exclusive use of the test database. Most fixtures roll back. To exercise a real runtime insert across two separate logins, the ORM permission test commits one synthetic customer with a fresh UUID, rolls back the investigation rows and removes only its own customer in cleanup. The API acceptance tests also commit a development-only fixture and investigations across real connections and remove their fixture records on exit. Inspect the test database if the process is interrupted. Pytest never runs migrations.
 
-For a separate **destructive round-trip** on the empty, dedicated test database only, stop other test runs and verify the schema and data first. The online CLI downgrade locks and checks every application table at the installed revision for rows. Use `python -m alembic -x target=test downgrade 716314628ebb` to roll back just the investigation table. At base, check that only the empty Alembic tracking table remains and pgvector is still installed before reapplying.
+For a separate **destructive round-trip** on the empty, dedicated test database only, stop other test runs and verify the schema and data first. The online CLI downgrade locks and checks every application table at the installed revision for rows. Use `python -m alembic -x target=test downgrade e493a27b19df` to roll back just the M5.1 operational tables. At base, check that only the empty Alembic tracking table remains and pgvector is still installed before reapplying.
 
 ```bash
 python -m alembic -x target=test downgrade base
@@ -141,6 +141,19 @@ python -m alembic -x target=test current
 # Inspect the test database at base before continuing.
 python -m alembic -x target=test upgrade head
 python -W error -m pytest -q -m banking
+```
+
+## M5.1 internal registration foundations
+
+Revision `7be19f04c2ad` adds operational records separate from the synthetic banking snapshot. The internal proposal function accepts a database connection and an investigation UUID. It requires a validated completed V4 result, explicit recognition, one evidenced purchase with two posted debits, a full uncorrected duplicate amount, financial review routing, validated policy selection and clear dispute history. It rechecks the customer’s banking evidence at the approved cutoff and checks registrations without a cutoff. A fallback recommendation preserves the investigation finding but cannot create a proposal.
+
+The caller owns the transaction. Identical pending requests return the existing proposal. Changed evidence requires invalidation and a new proposal identity. The runtime role can insert pending proposals and their audit events. Decisions, status changes and registration writes are reserved for a later milestone. Existing investigation endpoints do not create proposals. No money moves.
+
+After the isolated migration above, run the following from `backend/` to exercise the offline rules and rollback-only operational fixtures. The integration fixtures use mocked providers and commit temporary investigation and banking rows in `disputeiq_test` with cleanup.
+
+```bash
+python -W error -m pytest -q tests/unit/test_registration.py
+python -W error -m pytest -q -m banking tests/integration/test_action_proposals.py
 ```
 
 ## Synthetic banking data
@@ -186,7 +199,7 @@ DISPUTEIQ_TEST_CASES_PER_SCENARIO=20 backend/.venv/bin/python -W error -m pytest
 
 ### Populate and verify local development banking data
 
-Use the locked Python 3.12 environment and the local database settings above. Both URLs must specify `127.0.0.1:5432`, database `disputeiq` and no query parameters. The loader requires the ten banking tables in `public`. Development may use `716314628ebb` without investigations or `bad661726a74` with investigations. Revision `e493a27b19df` includes policy storage and is required for test provisioning. Investigation and policy rows are excluded from banking comparisons and writes. On a freshly provisioned empty development database, first run `python -m alembic upgrade head` from `backend/` with its environment active. This applies the schema permanently. Test migrations use the separate test selector described above.
+Use the locked Python 3.12 environment and the local database settings above. Both URLs must specify `127.0.0.1:5432`, database `disputeiq` and no query parameters. The loader requires the ten banking tables in `public`. Development may use `716314628ebb` without investigations or `bad661726a74` with investigations. Revision `e493a27b19df` includes policy storage. Test provisioning requires `7be19f04c2ad`. Investigation, policy and operational action rows are excluded from banking comparisons and writes. On a freshly provisioned empty development database, first run `python -m alembic upgrade head` from `backend/` with its environment active. This applies the schema permanently. Test migrations use the separate test selector described above.
 
 From the repository root, run the read-only checks below. On a populated baseline both should report an exact match. On an empty database the preflight reports ten empty tables and verification fails until provisioned.
 
@@ -260,7 +273,7 @@ Use only the local synthetic environment. A fixed simulated employee can access 
 | `POST /investigations` | Accepts only `customer_id` and `complaint`. Commits a running row, executes the graph once and saves the terminal state. |
 | `GET /investigations/{id}` | Reads the saved employee-scoped view without running the graph. |
 
-A normal POST **writes to the configured database and can call Gemini** when a key is configured. Use the restricted runtime login at revision `e493a27b19df`. Each POST creates a new case. Read the returned `Location` to check state instead of repeating a submission. A 201 response can include a controlled fallback or an indeterminate finding. Execution completion leaves the complaint unresolved. Monetary strings preserve exact INR amounts and JSON null means unknown.
+A normal POST **writes to the configured database and can call Gemini** when a key is configured. Use the restricted runtime login at revision `e493a27b19df` or `7be19f04c2ad`. Each POST creates a new case. Read the returned `Location` to check state instead of repeating a submission. A 201 response can include a controlled fallback or an indeterminate finding. Execution completion leaves the complaint unresolved. Monetary strings preserve exact INR amounts and JSON null means unknown.
 
 The complaint accepts an optional `payment_recognition` value of `recognized`, `unrecognized` or `unsure`. New completed investigations include `routing.action`, an employee instruction and the statuses of relevant duplicate disputes. Historical V1 and V2 investigations return `routing: null`. Financial balances remain in `result`.
 

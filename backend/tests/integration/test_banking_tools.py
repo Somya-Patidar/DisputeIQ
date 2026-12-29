@@ -16,6 +16,7 @@ from app.banking.search import TransactionSearch, search_transactions
 from app.db.base import Base
 from app.db.models import Merchant, Transaction
 from app.investigations.contracts import Complaint, InvestigationContext, InvestigationInput, Receipt
+from migrations.schema import ACTION_REVISION
 from migrations.database import APP, MIGRATOR, guarded_connection
 from scripts.generation.common import BankingRecords
 from scripts.generation.duplicates import generate_group
@@ -50,7 +51,7 @@ def records() -> Iterator[tuple[Connection, dict[str, BankingRecords]]]:
     cases = {group.answers[k].scenario: bank for k, bank in group.banking.items()}
     with guarded_connection(MIGRATOR, test=True) as db:
         assert db.scalars(text("SELECT version_num FROM public.alembic_version")).all() == [
-            "e493a27b19df"
+            ACTION_REVISION
         ]
         for table in Base.metadata.tables.values():
             assert db.scalar(select(1).select_from(table).limit(1)) is None

@@ -13,11 +13,12 @@ from sqlalchemy.exc import IntegrityError, ProgrammingError
 
 from app.db import models
 from app.db.base import Base
+from migrations.schema import ACTION_REVISION
 from migrations.database import APP, MIGRATOR, DatabaseGuardError, guarded_connection
 
 pytestmark = [pytest.mark.integration, pytest.mark.banking]
 TABLES = models.BANKING_TABLES
-REVISION = "e493a27b19df"
+REVISION = ACTION_REVISION
 
 
 @contextmanager

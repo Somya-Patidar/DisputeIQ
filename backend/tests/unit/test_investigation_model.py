@@ -1,6 +1,6 @@
 from decimal import Decimal
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from uuid import UUID
 
 import pytest
@@ -11,13 +11,26 @@ from sqlalchemy.dialects.postgresql import JSONB
 
 from app.db.base import Base
 from app.db.models import BANKING_MODELS, BANKING_TABLES, SORTED_BANKING_TABLES, Investigation
-from migrations.database import MIGRATOR
-from migrations.schema import check_test_schema
+from migrations.database import MIGRATOR, DatabaseGuardError
+from migrations.schema import ACTION_REVISION, POLICY_TABLES, check_test_schema
+from scripts.generation import load
+
+
+def test_action_revision_requires_policy_tables_in_loader() -> None:
+    db = Mock()
+    result = db.exec_driver_sql.return_value
+    result.one.return_value = ("127.0.0.1", 5432)
+    names = (set(Base.metadata.tables) - POLICY_TABLES) | {"alembic_version"}
+    result.all.return_value = [(name, MIGRATOR) for name in names]
+    result.scalars.return_value.all.return_value = [ACTION_REVISION]
+    db.scalar.return_value = False
+    with patch.object(load, "verify_identity"), pytest.raises(DatabaseGuardError, match="Missing policy"):
+        load._guard(db, MIGRATOR, test=False)
 
 
 def test_investigation_mapping() -> None:
     table = Investigation.__table__
-    assert len(Base.metadata.tables) == 15
+    assert len(Base.metadata.tables) == 20
     assert Base.metadata.tables["investigations"] is table
     assert Investigation not in BANKING_MODELS
     assert table.name not in BANKING_TABLES and table not in SORTED_BANKING_TABLES
@@ -45,12 +58,14 @@ def test_investigation_mapping() -> None:
 
 def test_revision_chain() -> None:
     scripts = ScriptDirectory(str(Path(__file__).resolve().parents[2] / "migrations"))
-    assert scripts.get_heads() == ["e493a27b19df"]
+    assert scripts.get_heads() == ["7be19f04c2ad"]
+    assert scripts.get_revision("7be19f04c2ad").down_revision == "e493a27b19df"
     assert scripts.get_revision("e493a27b19df").down_revision == "bad661726a74"
     assert scripts.get_revision("bad661726a74").down_revision == "716314628ebb"
 
 
 @pytest.mark.parametrize("revision, extra", [
+    ("7be19f04c2ad", set(Base.metadata.tables) - set(BANKING_TABLES)),
     ("e493a27b19df", {"investigations", "policy_documents", "policy_sections", "policy_citations", "policy_chunks"}),
     (None, set()), ("716314628ebb", set()), ("bad661726a74", {"investigations"}),
 ])
@@ -76,7 +91,7 @@ def test_installed_schema_guard(revision: str | None, extra: set[str]) -> None:
 def test_refuse_schema_drift(change: str, downgrade: bool) -> None:
     db = Mock()
     owners = dict.fromkeys([*Base.metadata.tables, "alembic_version"], MIGRATOR)
-    revisions = ["e493a27b19df"]
+    revisions = ["7be19f04c2ad"]
     if change == "extra":
         owners["extra_table"] = MIGRATOR
     elif change == "missing":

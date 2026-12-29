@@ -4,6 +4,7 @@ from types import MappingProxyType
 
 from sqlalchemy.schema import sort_tables
 
+from .actions import ActionAuditEvent, ActionDecision, ActionProposal, DisputeRegistration, RegisteredPayment
 from .disputes import Dispute
 from .investigations import Investigation
 from .master import Card, Customer, Merchant
@@ -21,6 +22,7 @@ BANKING_TABLES = MappingProxyType({model.__tablename__: model.__table__ for mode
 SORTED_BANKING_TABLES = tuple(sort_tables(sorted(BANKING_TABLES.values(), key=lambda t: t.name)))
 
 __all__ = [
+    "ActionAuditEvent", "ActionDecision", "ActionProposal", "DisputeRegistration", "RegisteredPayment",
     "PolicyChunk", "PolicyCitation", "PolicyDocument", "PolicySection",
     "Authorization",
     "Card",

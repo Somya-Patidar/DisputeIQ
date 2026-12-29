@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 
 from app.db.base import Base
 from app.db.models import BANKING_TABLES, LedgerEntry
+from migrations.schema import ACTION_REVISION
 from migrations.database import MIGRATOR, guarded_connection
 from scripts.generation import duplicates, failed_payments, refunds
 from scripts.generation.common import BankingRecords
@@ -32,7 +33,7 @@ def test_generated_rows_round_trip_in_savepoint() -> None:
     returns = refunds.generate_group(seed=42, reference_time=cutoff)
     with guarded_connection(MIGRATOR, test=True) as connection:
         revision = connection.scalars(text("SELECT version_num FROM public.alembic_version"))
-        assert revision.all() == ["e493a27b19df"]
+        assert revision.all() == [ACTION_REVISION]
         all_counts = {
             name: select(func.count()).select_from(table)
             for name, table in Base.metadata.tables.items()

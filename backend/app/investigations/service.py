@@ -10,7 +10,7 @@ from sqlalchemy import Connection, Engine, RowMapping, func, select
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.agent.finalization import Assessment
-from app.agent.graph import M2_SNAPSHOT, EvidenceProvenance, PairedEvidence, run_investigation
+from app.agent.graph import M2_SNAPSHOT, EvidenceProvenance, InvestigationOutcome, PairedEvidence, run_investigation
 from app.db.models import Customer, Investigation
 from app.investigations.contracts import (
     EMPLOYEE_ID, AggregateMoney, Complaint, Instant, InvestigationContext, InvestigationInput, InvestigationResult,
@@ -73,15 +73,8 @@ def customers(engine: Engine, limit: int, offset: int) -> list[CustomerOption]:
         return [CustomerOption.model_validate(row) for row in db.execute(statement).mappings()]
 
 
-def _view(row: RowMapping) -> InvestigationView:
-    fields = {k: row[k] for k in (
-        "id", "execution_status", "effective_at", "created_at", "completed_at", "failure_code",
-    )}
-    complaint = Complaint.model_validate(row["complaint"])
-    fields["context"] = ComplaintContext.submitted(row["customer_id"], complaint)
-    if row["execution_status"] != "completed":
-        return InvestigationView(**fields)
-
+def validated_outcome(row: RowMapping, complaint: Complaint) -> InvestigationOutcome:
+    """Shared integrity checks for a completed row loaded within the employee scope."""
     out = deserialize_outcome(row["outcome"])
     if (row["net_deduction"] != out.result.net_deduction
             or row["outstanding_excess"] != out.result.outstanding_excess
@@ -98,6 +91,19 @@ def _view(row: RowMapping) -> InvestigationView:
                 or receipts[0].amount != r.purchase_obligation
                 or receipts[0].issued_at != out.provenance.receipt_issued_at):
             raise ValueError("Inconsistent receipt")
+    return out
+
+
+def _view(row: RowMapping) -> InvestigationView:
+    fields = {k: row[k] for k in (
+        "id", "execution_status", "effective_at", "created_at", "completed_at", "failure_code",
+    )}
+    complaint = Complaint.model_validate(row["complaint"])
+    fields["context"] = ComplaintContext.submitted(row["customer_id"], complaint)
+    if row["execution_status"] != "completed":
+        return InvestigationView(**fields)
+
+    out = validated_outcome(row, complaint)
     explanation = out.explanation
     return InvestigationView(
         **fields, routing=out.routing, result=out.result, termination_reason=out.termination_reason,
