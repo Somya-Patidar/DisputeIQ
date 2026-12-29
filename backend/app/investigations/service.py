@@ -9,12 +9,13 @@ from pydantic import BaseModel, ValidationError
 from sqlalchemy import Connection, Engine, RowMapping, func, select
 from sqlalchemy.exc import SQLAlchemyError
 
-from app.agent.finalization import Assessment, Reference
+from app.agent.finalization import Assessment
 from app.agent.graph import M2_SNAPSHOT, EvidenceProvenance, PairedEvidence, run_investigation
 from app.db.models import Customer, Investigation
 from app.investigations.contracts import (
     EMPLOYEE_ID, AggregateMoney, Complaint, Instant, InvestigationContext, InvestigationInput, InvestigationResult,
 )
+from app.investigations.projection import Citation, ComplaintContext
 from app.investigations.persistence import deserialize_outcome, serialize_outcome
 from app.retrieval.recommend import recommend
 from app.investigations.policy_v4 import Recommendation
@@ -43,15 +44,9 @@ class CustomerOption(BaseModel):
     full_name: str
 
 
-class Citation(BaseModel):
-    ref: Reference
-    kind: str
-    basis: str
-    text: str
-
-
 class InvestigationView(BaseModel):
     id: UUID
+    context: ComplaintContext
     execution_status: Literal["running", "completed", "failed"]
     effective_at: Instant
     created_at: Instant
@@ -82,6 +77,8 @@ def _view(row: RowMapping) -> InvestigationView:
     fields = {k: row[k] for k in (
         "id", "execution_status", "effective_at", "created_at", "completed_at", "failure_code",
     )}
+    complaint = Complaint.model_validate(row["complaint"])
+    fields["context"] = ComplaintContext.submitted(row["customer_id"], complaint)
     if row["execution_status"] != "completed":
         return InvestigationView(**fields)
 
@@ -90,7 +87,6 @@ def _view(row: RowMapping) -> InvestigationView:
             or row["outstanding_excess"] != out.result.outstanding_excess
             or row["effective_at"] != M2_SNAPSHOT):
         raise ValueError("Inconsistent stored investigation")
-    complaint = Complaint.model_validate(row["complaint"])
     if out.routing and recognition(complaint) != out.assertion:
         raise ValueError("Inconsistent customer assertion")
     receipts = complaint.receipts
@@ -107,8 +103,7 @@ def _view(row: RowMapping) -> InvestigationView:
         **fields, routing=out.routing, result=out.result, termination_reason=out.termination_reason,
         outstanding_hold=out.reconciliation.outstanding_hold if isinstance(out.reconciliation, PairedResult) else None,
         explanation=explanation.text, explanation_source=explanation.source,
-        citations=tuple(Citation(ref=f.ref, kind=f.kind, basis=f.basis, text=f.text)
-                        for f in explanation.facts),
+        citations=tuple(Citation.saved(out, f) for f in explanation.facts),
         assessment=explanation.assessment, policy=out.policy.recommendation if out.policy else None,
     )
 

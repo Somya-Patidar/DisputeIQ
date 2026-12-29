@@ -1,0 +1,117 @@
+import { ComplaintContext } from './ComplaintContext'
+import type { BankingEvent, Investigation } from '@/lib/api'
+import { evidenceRows, inr, ist, resolveEvidence, topics } from '@/lib/results'
+import { Card } from '@/components/ui/card'
+import { Icon } from './Icon'
+
+type Rows = ReturnType<typeof evidenceRows>
+
+function References({ refs, rows }: { refs: string[]; rows: Rows }) {
+  function inspect(number: number) {
+    const detail = document.getElementById('evidence-' + number)
+    if (detail instanceof HTMLDetailsElement) {
+      detail.open = true
+      detail.querySelector('summary')?.focus({ preventScroll: true })
+    } else {
+      detail?.focus({ preventScroll: true })
+    }
+    detail?.scrollIntoView({ block: 'center' })
+  }
+  return <div className="references">
+    {refs.map((ref, i) => {
+      const row = resolveEvidence(rows, ref)
+      return row ? <button key={i} onClick={() => inspect(row.number)} aria-controls={'evidence-' + row.number}>
+        <span>{row.number}</span>{row.label}
+      </button> : <span key={i} className="muted">Reference unavailable</span>
+    })}
+  </div>
+}
+
+function Assessment({ view, rows }: { view: Investigation; rows: Rows }) {
+  const { assessment, explanation, explanation_source: source } = view
+  const additional = rows.filter(row => row.highlighted &&
+    !assessment?.claims.some(claim => claim.evidence.includes(row.ref)))
+  return <section className="assessment">
+    <h2>Financial assessment</h2>
+    {source === 'fallback' && <p className="advisory">The assessment used a fallback explanation.</p>}
+    {assessment?.claims.map(claim => <div className="claim" key={claim.topic}>
+      <div className="row flex-wrap">
+        <strong>{topics[claim.topic]}</strong>
+        <span className="basis">{claim.verdict.replaceAll('_', ' ')}</span>
+      </div>
+      <References rows={rows} refs={claim.evidence} />
+    </div>)}
+    {!!additional.length && <div className="claim">
+      <strong>Additional findings</strong>
+      <References rows={rows} refs={additional.map(row => row.ref)} />
+    </div>}
+    {!!assessment?.concerns.length && <p className="mt-3">Open questions · {assessment.concerns.map(t => topics[t]).join(', ')}</p>}
+    {explanation && (rows.length
+      ? <details className="explanation">
+          <summary><Icon name="file" size={16} />Full financial explanation<Icon name="down" size={16} /></summary>
+          <p>{explanation}</p>
+        </details>
+      : <p className="mt-2">{explanation}</p>)}
+    {!assessment && !explanation && <p className="muted">No financial explanation was returned.</p>}
+  </section>
+}
+
+const eventLabels = {
+  debit: 'Debit', reversal: 'Reversal credit', refund: 'Refund credit',
+  authorization: 'Authorization request', release: 'Release request',
+}
+
+function EventDetail({ event }: { event: BankingEvent }) {
+  return <li>
+    <div className="row flex-wrap">
+      <strong>{eventLabels[event.kind]} · {inr(event.amount)}</strong>
+      <span className="basis">{event.status?.replaceAll('_', ' ').toLowerCase() || 'Status unknown'}</span>
+    </div>
+    <time dateTime={event.occurred_at}>{ist(event.occurred_at)}</time>
+    {event.merchant_name && <p>{event.merchant_name}</p>}
+    {event.order_reference && <p>Order reference · {event.order_reference}</p>}
+  </li>
+}
+
+function EvidenceRow({ row, view }: { row: Rows[number]; view: Investigation }) {
+  const claims = view.assessment?.claims.filter(claim => claim.evidence.includes(row.ref))
+  const id = 'evidence-' + row.number
+  const heading = <>
+    <span className="number">{row.number}</span>
+    <span className="fact-copy">
+      <span className="fact-heading">
+        <strong>{row.label}</strong>
+        <span className={'basis ' + row.basis}>{row.status}</span>
+      </span>
+      <span>{row.text}</span>
+    </span>
+  </>
+  if (!claims?.length && !row.events?.length) return <div className="fact static-fact" tabIndex={-1} id={id}>{heading}</div>
+  return <details className="fact" id={id}>
+    <summary>{heading}<Icon name="down" size={16} /></summary>
+    <div className="fact-detail">
+      {!!row.events?.length && <ul>
+        {row.events.map((event, i) => <EventDetail key={i} event={event} />)}
+      </ul>}
+      {claims?.map(claim => <p key={claim.topic}>
+        Assessment · {topics[claim.topic]} · {claim.verdict.replaceAll('_', ' ')}
+      </p>)}
+    </div>
+  </details>
+}
+
+export function Evidence({ view }: { view: Investigation }) {
+  const rows = evidenceRows(view)
+  return <Card className="panel evidence">
+    {view.context && <ComplaintContext context={view.context} />}
+    {rows.length > 0 && <section>
+      <div className="evidence-title">
+        <h2>Banking evidence</h2>
+        <span className="muted">{rows.length} references</span>
+      </div>
+      {rows.map(row => <EvidenceRow key={row.number} row={row} view={view} />)}
+    </section>}
+    <Assessment view={view} rows={rows} />
+    {!rows.length && <p className="no-evidence muted">No banking evidence was returned for this investigation.</p>}
+  </Card>
+}
