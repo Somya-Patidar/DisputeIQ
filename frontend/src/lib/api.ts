@@ -4,7 +4,20 @@ export interface Customer {
 }
 
 export type Recognition = 'recognized' | 'unrecognized' | 'unsure'
+export type DocumentRef = { sha256: string; page: number }
+export type Leads = Partial<Record<'merchant_name' | 'amount' | 'purchase_date' | 'order_reference'
+  | 'refund_reference' | 'promised_amount', string>>
+export interface Observation {
+  source: 'merchant' | 'processor' | 'customer'
+  kind: string
+  observed_at: string
+  amount?: string
+  order_reference?: string
+  currency?: 'INR'
+  pdf?: DocumentRef
+}
 export interface Receipt {
+  pdf?: DocumentRef
   merchant_name: string
   order_reference: string
   issued_at: string
@@ -17,6 +30,8 @@ export interface Submission {
     text: string
     payment_recognition?: Recognition | null
     receipts?: Receipt[]
+    clues?: Leads
+    observations?: Observation[]
   }
 }
 
@@ -73,7 +88,23 @@ export interface ActionEvent {
   created_at: string
 }
 
+type Movement = { origin: string; kind: string; at: string; amount: string | null; status: string | null }
 export interface Investigation {
+  parent_id?: string | null
+  continuation_id?: string | null
+  clarification?: { source: string; request: string }[]
+  submitted?: {
+    merchant: string | null; purchase_date: string | null; amount: string | null; promised_amount: string | null
+    order_supplied: boolean; refund_reference_supplied: boolean; documents: string[]; observations: Movement[]
+  }
+  evidence?: Movement[]
+  financial?: {
+    association: 'candidate' | 'linked'; issue: 'payment' | 'refund'; movement: string
+    gross_posted_debits: string; posted_reversal_credits: string; posted_refund_credits: string
+    expected_refund: string | null; allocated_refund: string | null; refund_balance: string | null
+    unallocated_credits: string; recoverable: string | null; deadline: string | null; clock: string
+    late_posting: boolean
+  } | null
   action?: Registration | null
   approval_unavailable?: boolean
   context?: {
@@ -175,13 +206,30 @@ function readableEvidence({ citations, assessment, routing, policy }: Investigat
 }
 
 // Only project validated values into UI. Never display arbitrary error bodies.
+function extras(view: Investigation) {
+  const f = view.financial
+  const s = view.submitted
+  return [view.parent_id, view.continuation_id].every(id => id == null || isId(id))
+    && (!view.clarification || Array.isArray(view.clarification)
+      && view.clarification.every(q => q && strings([q.source, q.request])))
+    && (!f || (['candidate', 'linked'].includes(f.association) && ['payment', 'refund'].includes(f.issue)
+      && strings([f.movement, f.clock]) && (f.deadline === null || typeof f.deadline === 'string')
+      && [f.gross_posted_debits, f.posted_reversal_credits, f.posted_refund_credits, f.expected_refund,
+        f.allocated_refund, f.refund_balance, f.unallocated_credits, f.recoverable].every(money)))
+    && (!s || (strings(s.documents) && money(s.amount) && money(s.promised_amount)
+      && [s.merchant, s.purchase_date].every(v => v === null || typeof v === 'string')))
+    && [view.evidence, s?.observations].every(rows => rows === undefined || Array.isArray(rows)
+      && rows.every(e => e && strings([e.origin, e.kind, e.at]) && money(e.amount)
+        && (e.status == null || typeof e.status === 'string')))
+}
+
 function readable(view: Investigation): boolean {
   const { result, routing, policy } = view
   return ['running', 'completed', 'failed'].includes(view.execution_status)
     && (view.execution_status !== 'completed' || !!result)
     && (!result || (['resolved', 'unresolved'].includes(result.status)
       && money(result.net_deduction) && money(result.outstanding_excess)))
-    && money(view.outstanding_hold) && readableEvidence(view) && readableContext(view.context)
+    && extras(view) && money(view.outstanding_hold) && readableEvidence(view) && readableContext(view.context)
     && (!routing || (typeof routing.instruction === 'string'
       && ['clarify', 'urgent_review', 'manual_review', 'financial_review', 'existing_dispute'].includes(routing.action)))
     && (!policy || (typeof policy.next_step === 'string' && typeof policy.finding === 'string'))
@@ -200,10 +248,13 @@ async function read(response: Response, expectedId?: string): Promise<Investigat
   return body
 }
 
-export async function submit(input: Submission): Promise<Investigation> {
-  return read(await fetch('/api/investigations', {
+export async function submit(input: Submission, parent?: string): Promise<Investigation> {
+  if (parent && !isId(parent)) throw new ApiError(422)
+  const { receipts, clues, observations, payment_recognition } = input.complaint
+  const body = parent ? { receipts, clues, observations, payment_recognition } : input
+  return read(await fetch(parent ? '/api/investigations/' + parent + '/clarifications' : '/api/investigations', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(input), redirect: 'error',
+    body: JSON.stringify(body), redirect: 'error',
   }))
 }
 

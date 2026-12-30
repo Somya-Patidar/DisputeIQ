@@ -29,6 +29,7 @@ export default function App() {
   const [view, setView] = useState<Investigation>()
   const [revision, setRevision] = useState(0)
   const [dialog, setDialog] = useState<'customer' | 'investigation' | null>(null)
+  const [follow, setFollow] = useState(false)
   const [busy, setBusy] = useState(false)
   const sending = useRef(false)
   const [uncertain, setUncertain] = useState(pending)
@@ -44,6 +45,8 @@ export default function App() {
 
   function navigate(next: string, result?: Investigation) {
     setDialog(null)
+    setFollow(false)
+    setPostError('')
     const hash = next ? savedPath + next : '#/'
     if (location.hash !== hash) history.pushState(null, '', hash)
     setGetError('')
@@ -56,6 +59,7 @@ export default function App() {
   useEffect(() => {
     function sync() {
       setDialog(null)
+      setFollow(false)
       setId(currentId())
       setView(undefined)
       setGetError('')
@@ -91,23 +95,24 @@ export default function App() {
   }, [id, revision, view, uncertain, busy])
 
   async function run(input: Submission) {
-    if (sending.current || uncertain || id) return
+    if (sending.current || uncertain || (id && !follow)) return
     sending.current = true
     setBusy(true)
     setSavedId('')
     setPostError('')
     remember('unknown')
     try {
-      const result = await submit(input)
+      const result = await submit(input, follow ? id : undefined)
       mark('')
       setFormKey(n => n + 1)
       // Browser history and pasted case links can change during the synchronous POST.
-      if (currentId()) setSavedId(result.id)
+      if (currentId() !== id) setSavedId(result.id)
       else navigate(result.id, result)
     } catch (error) {
-      if (error instanceof ApiError && (error.status === 422 || error.status === 404)) {
+      if (error instanceof ApiError && (error.status === 422 || error.status === 409 || error.status === 404)) {
         mark('')
-        setPostError(error.status === 422 ? 'Check the complaint and receipt details before trying again.'
+        setPostError(error.status === 409 ? 'Evidence conflicts, adds nothing new or has already been continued. Check the saved result.' :
+          error.status === 422 ? 'Check the complaint and receipt details before trying again.'
           : 'Customer not found. Select a customer again.')
       } else {
         mark(error instanceof ApiError && error.id ? error.id : 'unknown')
@@ -135,7 +140,7 @@ export default function App() {
       </div>
     </header>
     <main className="wrap">
-      <div hidden={!!id && !busy}>
+      <div>
         {savedId && <div role="status" className="notice mb-5">
           Your submission was saved while you were navigating.
           <button onClick={() => navigate(savedId)}>Open saved investigation · {savedId}</button>
@@ -149,10 +154,13 @@ export default function App() {
             <div><button onClick={() => mark('')}>I’ve checked and need to submit again</button></div>
           </>}
         </div>}
-        <Intake key={formKey} busy={busy} locked={!!uncertain} run={run}
-          picker={dialog === 'customer'} setPicker={show => setDialog(show ? 'customer' : null)} />
+        {(!id || follow) && <Intake key={id + '-' + formKey} parent={follow ? view : undefined}
+          cancel={() => navigate(id)} busy={busy} locked={!!uncertain} run={run}
+          picker={dialog === 'customer'} setPicker={show => setDialog(show ? 'customer' : null)} />}
       </div>
-      {id && !busy && (view ? <Result key={id} view={view} back={() => navigate('')} refresh={() => navigate(id)} />
+      {id && !follow && !busy && (view ? <Result start={() => {
+        setFollow(true); setPostError(''); window.scrollTo(0,0)
+      }} key={id} view={view} back={() => navigate('')} refresh={() => navigate(id)} />
         : getError ? <div className="notice warning" role="alert">
           <h1>Investigation unavailable</h1>
           <p>{getError}</p>

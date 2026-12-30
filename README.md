@@ -2,13 +2,13 @@
 
 DisputeIQ is a simulated tool for issuing-bank employees investigating domestic Indian Visa debit card purchases at points of sale and online.
 
-**M5 approval workflow and dashboard implemented, pending review.** The employee workspace supports complaint intake, financial evidence and policy guidance for duplicate deductions. Failed payment and missing refund workflows are pending.
+**M6 employee workflow under review.** One workspace covers duplicate deductions, failed purchases and missing or partial refunds. Employees can review digital PDF evidence, supply clarification and reopen linked results. Only eligible duplicate registrations enter the separate approval workflow.
 
 ## What works today
 
 | Component | Implemented and verified |
 | --- | --- |
-| Frontend | A responsive React and TypeScript workspace for customer selection, C1 submission and saved results. UI.3 browser acceptance used the Vite proxy, FastAPI and isolated PostgreSQL with mocked Gemini and a fixture policy search. |
+| Frontend | A responsive React and TypeScript workspace for customer selection, structured C1–C3 intake, reviewed evidence, clarification and linked results. M6 browser acceptance used the Vite proxy, FastAPI and isolated PostgreSQL with mocked Gemini and a fixture policy search. |
 | Backend | FastAPI lists customers, runs and persists investigations, and reloads saved results. `GET /health` remains independent of database and provider configuration. |
 | Database | SQLAlchemy and Psycopg 3 provide pooled PostgreSQL connections. Opt-in tests verify the development database, application role, pgvector and connection release. |
 | Banking models | Ten SQLAlchemy mappings and an initial Alembic migration. PostgreSQL constraints, runtime permissions and a migration round-trip were verified on `disputeiq_test`. A separate investigation mapping and migration were verified on `disputeiq_test` at `bad661726a74`. |
@@ -131,7 +131,7 @@ python -m alembic -x target=test check
 python -W error -m pytest -q -m banking
 ```
 
-Expect `af52c7ea1012 (head)`. The tests require empty business and checkpoint data tables (checkpoint_migrations contains the adapter versions) and exclusive use of the test database. Most fixtures roll back. To exercise a real runtime insert across two separate logins, the ORM permission test commits one synthetic customer with a fresh UUID, rolls back the investigation rows and removes only its own customer in cleanup. The API acceptance tests also commit a development-only fixture and investigations across real connections and remove their fixture records on exit. Inspect the test database if the process is interrupted. Pytest never runs migrations.
+Expect `b62caf1106b2 (head)`. The tests require empty business and checkpoint data tables (checkpoint_migrations contains the adapter versions) and exclusive use of the test database. Most fixtures roll back. To exercise a real runtime insert across two separate logins, the ORM permission test commits one synthetic customer with a fresh UUID, rolls back the investigation rows and removes only its own customer in cleanup. The API acceptance tests also commit a development-only fixture and investigations across real connections and remove their fixture records on exit. Inspect the test database if the process is interrupted. Pytest never runs migrations.
 
 For a separate **destructive round-trip** on the empty, dedicated test database only, stop other test runs and verify the schema and data first. The online CLI downgrade locks and checks every application table at the installed revision for rows. Use `python -m alembic -x target=test downgrade 7be19f04c2ad` to roll back the approval function and checkpoint storage. At base, check that only the empty Alembic tracking table remains and pgvector is still installed before reapplying.
 
@@ -145,7 +145,7 @@ python -W error -m pytest -q -m banking
 
 ## M5.1 internal registration foundations
 
-Revision `7be19f04c2ad` adds operational records separate from the synthetic banking snapshot. The internal proposal function accepts a database connection and an investigation UUID. It requires a validated completed V4 result, explicit recognition, one evidenced purchase with two posted debits, a full uncorrected duplicate amount, financial review routing, validated policy selection and clear dispute history. It rechecks the customer’s banking evidence at the approved cutoff and checks registrations without a cutoff. A fallback recommendation preserves the investigation finding but cannot create a proposal.
+Revision `7be19f04c2ad` adds operational records separate from the synthetic banking snapshot. The internal proposal function accepts a database connection and an investigation UUID. It requires a validated completed V4 or V5 duplicate result, explicit recognition, one evidenced purchase with two posted debits, a full uncorrected duplicate amount, financial review routing, validated policy selection and clear dispute history. It rechecks the customer’s banking evidence at the approved cutoff and checks registrations without a cutoff. A fallback recommendation preserves the investigation finding but cannot create a proposal.
 
 The caller owns the transaction. Identical pending requests return the existing proposal. Changed evidence requires invalidation and a new proposal identity. The runtime role can insert pending proposals and their audit events. M5.2 restricts decision, status and registration writes to a scoped PostgreSQL function. No money moves.
 
@@ -190,7 +190,7 @@ python -m alembic current
 python -m alembic check
 ```
 
-Expect `af52c7ea1012`. This migration initializes the checkpoint tables. No separate saver setup or additional runtime permissions are required. Keep the development server stopped until migration completes. These commands target development. Use the explicit `-x target=test` commands above for isolated testing.
+Expect `b62caf1106b2`. This revision extends the existing proposal trigger to eligible V5 duplicates after checkpoint setup at `af52c7ea1012`. No separate saver setup or additional runtime permissions are required. Keep the development server stopped until migration completes. These commands target development. Use the explicit `-x target=test` commands above for isolated testing.
 
 ## Synthetic banking data
 
@@ -235,7 +235,7 @@ DISPUTEIQ_TEST_CASES_PER_SCENARIO=20 backend/.venv/bin/python -W error -m pytest
 
 ### Populate and verify local development banking data
 
-Use the locked Python 3.12 environment and the local database settings above. Both URLs must specify `127.0.0.1:5432`, database `disputeiq` and no query parameters. The loader requires the ten banking tables in `public`. Development may use `716314628ebb` without investigations or `bad661726a74` with investigations. Revision `e493a27b19df` includes policy storage. Test provisioning requires `af52c7ea1012`. Investigation, policy and operational action rows are excluded from banking comparisons and writes. On a freshly provisioned empty development database, first run `python -m alembic upgrade head` from `backend/` with its environment active. This applies the schema permanently. Test migrations use the separate test selector described above.
+Use the locked Python 3.12 environment and the local database settings above. Both URLs must specify `127.0.0.1:5432`, database `disputeiq` and no query parameters. The loader requires the ten banking tables in `public`. Development may use `716314628ebb` without investigations or `bad661726a74` with investigations. Revision `e493a27b19df` includes policy storage. Test provisioning requires `b62caf1106b2`. Investigation, policy and operational action rows are excluded from banking comparisons and writes. On a freshly provisioned empty development database, first run `python -m alembic upgrade head` from `backend/` with its environment active. This applies the schema permanently. Test migrations use the separate test selector described above.
 
 From the repository root, run the read-only checks below. On a populated baseline both should report an exact match. On an empty database the preflight reports ten empty tables and verification fails until provisioned.
 
@@ -299,7 +299,7 @@ The harness verifies the reviewed digest before ranking. Each method runs in a f
 
 In the original untuned development run, the top five parents contained every required provision for 8/34 questions with metadata, 30/34 with BM25, 30/34 with dense retrieval and 31/34 with RRF. On the six multi-section questions, the corresponding counts were 1, 4, 2 and 3. All four methods returned candidates for five of the six unsupported questions. This small benchmark measures retrieval coverage only. It does not establish reliable abstention or a general advantage for hybrid retrieval.
 
-## M2 investigation API
+## Investigation API
 
 Use only the local synthetic environment. A fixed simulated employee can access the development customers at the approved banking cutoff of 2026-01-10 12:30 UTC. There is no employee login. Keep the server on loopback.
 
@@ -308,13 +308,15 @@ Use only the local synthetic environment. A fixed simulated employee can access 
 | `GET /customers?limit=25&offset=0` | Returns customer IDs and names in stable name and ID order. Limit is 1–100 and offset is 0–10000. |
 | `POST /investigations` | Accepts only `customer_id` and `complaint`. Commits a running row, executes the graph once and saves the terminal state. |
 | `GET /investigations/{id}` | Reads the saved employee-scoped view without running the graph. |
+| `POST /evidence/pdf` | Send a raw `application/pdf` body for local preview. No customer ID, database or model call. |
+| `POST /investigations/{id}/clarifications` | Add structured evidence to an authorized pending question. Produces a linked investigation with its own ID. |
 | `POST /actions/{id}/decision` | Send only `{"decision":"approved","version":1}` or `{"decision":"rejected","version":1}` using the displayed version. Returns the saved action and any receipt. |
 | `POST /investigations/{id}/run` | No body. Recovers approval work and returns the current action or null if ineligible. |
 | `GET /investigations/{id}/timeline` | Returns ordered action events with action ID, version, event and creation time. |
 
-A normal POST **writes to the configured database and can call Gemini** when a key is configured. Use the restricted runtime login at revision `af52c7ea1012` for approval support. Each POST creates a new case. Read the returned `Location` to check state instead of repeating a submission. A 201 response can include a controlled fallback or an indeterminate finding. Execution completion leaves the complaint unresolved. Monetary strings preserve exact INR amounts and JSON null means unknown.
+A normal POST **writes to the configured database and can call Gemini** when a key is configured. Use the restricted runtime login at revision `b62caf1106b2` for V4 and V5 approval support. Each initial investigation POST creates a new case. Read the returned `Location` to check state instead of repeating a submission. A 201 response can include a controlled fallback or an indeterminate finding. Execution completion leaves the complaint unresolved. Monetary strings preserve exact INR amounts and JSON null means unknown.
 
-The complaint accepts an optional `payment_recognition` value of `recognized`, `unrecognized` or `unsure`. New completed investigations include `routing.action`, an employee instruction and the statuses of relevant duplicate disputes. Historical V1 and V2 investigations return `routing: null`. Financial balances remain in `result`.
+The complaint accepts an optional `payment_recognition` value of `recognized`, `unrecognized` or `unsure`. New completed investigations include `routing.action`, an employee instruction and the statuses of relevant disputes. Historical V1 and V2 investigations return `routing: null`. Financial balances remain in `result`.
 
 POST and GET return the same read-only `context` projection from the saved row, including for running and failed cases. It contains `customer_id`, `complaint_text`, nullable `payment_recognition` and `receipts[]` with `merchant_name`, `order_reference`, `issued_at`, `amount` and `currency`. These are submitted details. No customer name was snapshotted. Common credential patterns and card-like numbers are masked for display. Use synthetic inputs only and never submit secrets.
 
@@ -322,11 +324,77 @@ Banking `citations[].events[]` expose `kind`, `amount`, `occurred_at`, nullable 
 
 Invalid requests return 422 and missing or inaccessible records return 404. A persisted execution failure returns 500 with a case ID and controlled failure code. Storage failures return 503. If an ID is available, check it with GET. An interrupted write can leave a running case that needs manual review.
 
-### Policy guidance for duplicate deductions
+### M6.2 structured payment and refund review
 
-New V4 responses include `policy` with the verified or provisional finding, employee instruction, missing evidence, limitations, source, failure state and citations. Each citation includes a local guidance summary, authority, version, locator, stable section ID and source SHA-256. Guidance summaries are paraphrases. V1–V3 return `policy: null`. GET uses the stored decision and requires no encoder, policy lookup or Gemini call.
+To investigate a lead without a normal receipt, supply structured clues in the existing complaint. For example, a synthetic complaint object could contain
 
-For verified payments the service constructs a query from controlled findings and checks the event and review dates. It combines hybrid candidates with mandatory provisions, restricting the model projection to relevant simulated procedure passages. One additional structured Gemini call can prioritize supported reasons and select optional references. Server code controls financial values and actions. The policy request has a 512-output-token cap and no retries. A denial bypasses model calls and search for policy passages. Pinned intake safeguards remain available without a verified event. Missing evidence and failures preserve the financial findings and routing. No filing, regulatory award or other sensitive action is executed.
+```json
+{
+  "text": "Checkout failed and the shop later sent a refund notice.",
+  "clues": {"merchant_name": "Example Shop", "amount": "250.00", "purchase_date": "2026-01-08",
+            "order_reference": "demo-order", "refund_reference": "demo-advice-1", "promised_amount": "100.00"},
+  "observations": [{"source": "merchant", "kind": "refund_approved",
+                    "order_reference": "demo-order", "currency": "INR",
+                    "observed_at": "2026-01-09T10:00:00+05:30", "amount": "100.00"}]
+}
+```
+
+Receipts and clues can coexist. Search requires a receipt, an order reference or a full merchant name and amount. Dates narrow candidates by India calendar day. A submitted refund reference enables tracing. A merchant and amount match alone leaves purchase identity unresolved. A dated merchant or processor observation can supply a matching order reference after a unique scoped search. Enter `purchase_date` as the India calendar date (`YYYY-MM-DD`). The example illustrates the request shape and uses fictitious references.
+
+V5 separates the planner's optional `interpretation`, the saved `discovery` summary, the safe `evidence` timeline and the deterministic `result`. For payment and refund reviews, `financial` includes candidate or linked status, gross debit, hold, posted corrections, allocation, timing and missing information. A submitted merchant decision tied to the purchase can support comparison with actual credits. Its provenance is reported by the submitter. The service cannot authenticate documents or establish legal entitlement. Promises, processing states and unallocated credits never count as posted recovery for a purchase.
+
+For qualifying domestic failed purchases, the timing check requires a posted debit, affirmative channel-specific evidence and a processor record of non-customer failure. The transaction calendar date in India starts T+5. Missing confirmation history leaves the clock unresolved. Merchant refunds have no assumed deadline. A late customer posting alone cannot establish the issuer receipt date.
+
+Use `routing` and `policy` for next steps. Urgent handling takes precedence. Only eligible duplicate findings can enter M5, including verified retries. Missing identity or incomplete searches can still produce an unresolved `discovery_v1` response. GET reads saved outcomes including historical V1–V4 without replay. The separate `submitted` projection shows submitted observations and reviewed document provenance.
+
+Run the development-case checks from the repository root with the isolated test database above. This uses synthetic development fixtures, mocked Gemini and simulated policy candidates.
+
+```bash
+HF_HUB_OFFLINE=1 DISPUTEIQ_COMPARE_C1=0 DISPUTEIQ_TEST_CASES_PER_SCENARIO=2 \
+  backend/.venv/bin/python -W error -m pytest -q -m banking \
+  backend/tests/integration/test_investigation_api.py -k test_financial_development
+```
+
+### M6.3 employee workflow
+
+Choose a synthetic customer and enter the complaint. Use **Payment & refund details** for leads and **Add observation** for dated evidence. Record unknown merchant confirmation separately from affirmative non-receipt. Use the India calendar day and IST times through 10 January 2026 at 18:00. A UTC transaction can fall on the following India date. No complaint category is required.
+
+**Review PDF** accepts text-based digital evidence up to 2 MiB and five pages. Use one labelled field per line, for example:
+
+```text
+Merchant: Demo Books
+Order reference: SHOP-283
+Refund amount: INR 200.15
+Refund reference: DEMO-REF-2
+Status: Refund approved
+Observed at: 2026-01-09T07:00:00Z
+```
+
+Receipts use `Amount` and `Issued at`. Include a timezone (Z, numeric offset or IST) on timestamps. Check the selected page and correct the proposed fields before confirming. The Linux backend uses the locked pypdf dependency in a time- and memory-limited local process. It discards the raw upload. The employee-submitted SHA-256, page and reviewed values are retained with the observation or receipt. These references do not authenticate a document. For scans, encrypted files or unsupported layouts, enter independently checked details manually or refer to operations. Never submit real credentials or card data.
+
+**Add clarification** accepts only new `clues`, `observations`, `receipts` and/or explicit `payment_recognition`. The server retains the original complaint, customer, employee and snapshot. Previously submitted evidence remains accessible in the parent. A corrected unmatched refund reference can replace the active search lead. A second unmatched trace or a purchase without a bank order may need operations review. A bank-side reference alone does not prove that an unallocated credit belongs to the purchase.
+
+Each step permits one successor. Identical resubmissions return the same investigation without running the graph again. Conflicting or stale submissions return HTTP 409. Follow the saved links or refresh the parent after an uncertain response. Approval history stays with the original investigation. Clarification never approves or executes a prior proposal. M6.3 uses the existing JSONB columns at the M6.2 head and adds no migration.
+
+**Interrupted clarification.** Read the original investigation and follow `continuation_id`. If no child is visible after an uncertain response, resubmit only the identical additional evidence against the same parent. A concurrent request can return a running child. Refresh its saved ID. If it remains running or failed, refer both IDs to operations for manual review. The successor slot stays reserved. There is no automated restart, replacement or financial execution through clarification. The `/run` endpoint recovers M5 approval work only.
+
+### Opt-in browser acceptance
+
+Use the empty, migrated `disputeiq_test` database exclusively, the existing frontend installation, Node 24, locally installed Playwright and its Chromium browser. The example below uses the local Playwright CLI installation. If Playwright is already resolvable by Node, omit `NODE_PATH`. Set `CHROMIUM_PATH` to the installed headless shell if the browser revision differs. From the repository root run
+
+```bash
+NODE_PATH="$(npm root -g)/@playwright/cli/node_modules" PYTHONPATH=backend/tests/unit \
+  HF_HUB_OFFLINE=1 DISPUTEIQ_COMPARE_C1=0 backend/.venv/bin/python -W error -m pytest \
+  -q -m banking backend/tests/integration/browser_acceptance.py
+```
+
+Pytest starts loopback FastAPI and Vite with the guarded test engine, mock provider and synthetic policy candidates. It exercises one development example per scenario, checks routing, and includes registration, mobile layout and a separate reviewed-PDF continuation. The test fixture removes only its own rows and checks for empty application tables. After an interruption inspect the isolated database before another run. No screenshots are written. This is a representative UI check. Financial assertions and recovery tests also run separately in the backend suite.
+
+### Policy guidance
+
+V4 and V5 responses include `policy` with the verified or provisional finding, employee instruction, missing evidence, limitations, source, failure state and citations. Each citation includes a local guidance summary, authority, version, locator, stable section ID and source SHA-256. Guidance summaries are paraphrases. V1–V3 return `policy: null`. GET uses the stored decision and requires no encoder, policy lookup or Gemini call.
+
+For verified payments the service constructs a query from controlled findings and checks the event and review dates. It combines hybrid candidates with mandatory provisions, restricting passage text to simulated procedures and using reviewed summaries for applicable regulatory timing provisions. One additional structured Gemini call can prioritize supported reasons and select optional references. Server code controls financial values and actions. The policy request has a 512-output-token cap and no retries. A denial bypasses model calls and search for policy passages. Pinned intake safeguards remain available without a verified event. Missing evidence and failures preserve the financial findings and routing. No filing, regulatory award or other sensitive action is executed.
 
 For the opt-in comparison, provision the local CPU model, approved development policies and an empty migrated test database. The following uses mocked Gemini and reads the development corpus through the restricted role. All API writes use isolated test fixtures.
 
@@ -391,6 +459,21 @@ Activate the virtual environment with `source backend/.venv/bin/activate` from t
 
 The default selection excludes the `integration` marker. An explicit `-m` overrides that selection. The empty expression selects all tests. Runs that include integration tests fail if the database configuration is missing or PostgreSQL is unavailable.
 
+### Development-only regression
+
+On a stable clock with exclusive use of the isolated test database, run from the repository root
+
+```bash
+HF_HUB_OFFLINE=1 DISPUTEIQ_COMPARE_C1=0 DISPUTEIQ_TEST_CASES_PER_SCENARIO=2 \
+  backend/.venv/bin/python -W error -m pytest -q -m 'banking or not integration' \
+  --ignore=backend/tests/unit/test_development_input.py \
+  --ignore=backend/tests/integration/test_load.py \
+  --deselect=backend/tests/unit/test_dataset.py::test_reproducibility_and_partition_stability \
+  --deselect=backend/tests/unit/test_dataset.py::test_distribution_variation_and_reconciliation
+```
+
+The exclusions avoid mixed partitions. Run the six development connectivity checks separately with `PGOPTIONS='-c default_transaction_read_only=on' backend/.venv/bin/python -W error -m pytest -q -m 'integration and not banking' backend/tests/integration/test_database.py`. The opt-in browser harness is separate.
+
 ### Optional live Gemini check
 
 The offline tests use mocked Gemini responses. For a separate live check, configure `GEMINI_API_KEY` in the environment or ignored root `.env` and use the default `gemini-3.5-flash-lite` model. From the repository root run
@@ -421,21 +504,21 @@ python -m piptools compile --extra dev --allow-unsafe --strip-extras --no-emit-i
 
 To update an existing `backend/.venv`, activate it and run `python -m piptools sync requirements.txt` from `backend/`. This also removes packages that are no longer in the lockfile.
 
-## Planned investigation workflows
+## Investigation workflows
 
-A customer sees two deductions for one purchase. An employee needs to check whether both amounts posted, whether a hold was released and whether someone already opened a dispute. A matching amount and merchant alone cannot answer those questions. DisputeIQ will assemble the relevant records, cite policy and explain the next permitted step.
+A customer sees two deductions for one purchase. An employee needs to check whether both amounts posted, whether a hold was released and whether someone already opened a dispute. A matching amount and merchant alone cannot answer those questions. DisputeIQ assembles the relevant records, cites available policy and explains the next permitted step.
 
 ### Complaint types
 
-| Complaint | What the employee will see |
+| Complaint | What the employee sees |
 | --- | --- |
 | Duplicate deduction | Related purchases, holds, postings, reversals and evidence for or against duplicate processing |
 | Failed payment with a deduction | Payment and ledger status, reversal evidence and any follow-up due |
 | Missing or partial refund | Expected refund, matched credits, remaining amount and missing evidence |
 
-Unauthorized activity will trigger urgent escalation. Existing cases will support status checks, overdue detection and duplicate prevention. Simulated duplicate registration requires employee approval and server-side validation. The simulator cannot move money.
+Reported non-recognition triggers urgent review. Existing cases support status checks, applicable due-date checks and duplicate prevention. Simulated duplicate registration requires employee approval and server-side validation. The simulator cannot move money.
 
-### Planned architecture
+### Architecture
 
 ```mermaid
 flowchart TD
@@ -443,10 +526,10 @@ flowchart TD
   API --> S[Investigation service]
   S --> G[Single LangGraph agent]
   G --> T[Banking and evidence tools]
-  G --> R[Policy retrieval]
+  S --> R[Policy retrieval]
   T --> DB[(PostgreSQL)]
   R --> DB
-  G --> P[Findings and proposed actions]
+  G --> P[Findings and guidance]
   P --> V[Rules and approval checks]
   API -->|Employee decision| V
   V --> A[Permitted simulated actions]
@@ -455,7 +538,7 @@ flowchart TD
 
 The investigation service coordinates evidence gathering and persistence. A bounded LangGraph agent selects evidence requests. Python rules determine eligibility and the registration handler rechecks approval before execution.
 
-M2 uses the Gemini SDK directly. Groq integration and a shared provider interface are deferred until M7, subject to reliability and quota needs. The standalone policy evaluator compares metadata, BM25, local BGE with pgvector and reciprocal rank fusion. C1 uses hybrid retrieval with mandatory provisions and deterministic controls.
+M2 uses the Gemini SDK directly. Groq integration and a shared provider interface are deferred until M7, subject to reliability and quota needs. The standalone policy evaluator compares metadata, BM25, local BGE with pgvector and reciprocal rank fusion. Payment reviews use hybrid retrieval with mandatory provisions and deterministic controls.
 
 ### Roadmap and evaluation
 
@@ -465,4 +548,4 @@ The evaluation plan covers 25 scenarios plus safety and fallback cases. Planned 
 
 ## Limits
 
-Use synthetic data only. DisputeIQ has no live banking integration and cannot move money. Document processing and employee authentication are future work. The simulator provides no compliance guarantee.
+Use synthetic data only. DisputeIQ has no live banking integration and cannot move money. Digital PDF review supports labelled text only. Document authentication, OCR and employee authentication are unavailable. The simulator provides no compliance guarantee.

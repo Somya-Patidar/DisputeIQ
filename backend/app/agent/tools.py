@@ -2,6 +2,8 @@
 
 import re
 from dataclasses import dataclass
+from datetime import datetime, time
+from typing import Literal, get_args
 from uuid import UUID
 
 from google.genai import interactions
@@ -12,10 +14,11 @@ from sqlalchemy.exc import SQLAlchemyError
 from app.agent.budget import InvestigationBudget
 from app.banking.disputes import DisputeEvidence, get_existing_disputes
 from app.banking.evidence import PaymentEvidence, PaymentUnavailable, get_payment_evidence
+from app.banking.refunds import RefundTrace, trace_refund_reference
 from app.banking.search import (
     TransactionCandidate, TransactionSearch, TransactionSearchResult, search_transactions,
 )
-from app.investigations.contracts import InvestigationInput, Receipt
+from app.investigations.contracts import INDIA, Clues, Complaint, Interpretation, InvestigationInput, Receipt
 
 
 class _Search(TransactionSearch):
@@ -38,6 +41,22 @@ class _Lookup(BaseModel, extra="forbid"):
     transaction_ref: str = Field(pattern=r"^txn_[1-9][0-9]*$")
 
 
+SEARCH = "search_transactions"
+TRACE = "trace_refund_reference"
+
+
+class _Trace(BaseModel, extra="forbid", frozen=True):
+    refund_ref: Literal["refund_1"]
+
+
+# Only the server resolves submitted clues. The planner cannot broaden the query.
+SCOPED_SEARCH: interactions.FunctionParam = {
+    "type": "function", "name": SEARCH,
+    "description": "Search using all authorized purchase clues already on file.",
+    "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
+}
+
+
 TOOLS: list[interactions.FunctionParam] = [
     {
         "type": "function",
@@ -56,6 +75,14 @@ TOOLS: list[interactions.FunctionParam] = [
                 "end_at": {"type": "string", "format": "date-time"},
             },
             "additionalProperties": False,
+        },
+    },
+    {
+        "type": "function", "name": TRACE,
+        "description": "Trace the submitted refund reference using its alias refund_1.",
+        "parameters": {
+            "type": "object", "properties": {"refund_ref": {"type": "string", "enum": ["refund_1"]}},
+            "required": ["refund_ref"], "additionalProperties": False,
         },
     },
     {
@@ -126,6 +153,22 @@ def receipt_scope(receipts: tuple[Receipt, ...]) -> Receipt | None:
     return None
 
 
+def purchase_scope(complaint: Complaint) -> TransactionSearch | None:
+    clues = complaint.clues or Clues()
+    receipt = receipt_scope(complaint.receipts)
+    merchant = receipt.merchant_name if receipt else clues.merchant_name
+    amount = receipt.amount if receipt else clues.amount
+    order = receipt.order_reference if receipt else clues.order_reference
+    if not order and not (merchant and amount):
+        return None
+    day = clues.purchase_date
+    return TransactionSearch(
+        merchant_name=merchant, amount=amount, merchant_order_reference=order,
+        start_at=datetime.combine(day, time.min, INDIA) if day else None,
+        end_at=datetime.combine(day, time.max, INDIA) if day else None,
+    )
+
+
 class BankingTools:
     """Create once per investigation. Only dispatch results are model-visible."""
 
@@ -133,10 +176,20 @@ class BankingTools:
         self, investigation: InvestigationInput, *, budget: InvestigationBudget | None = None,
     ) -> None:
         self._budget = budget
+        self.interpretation: Interpretation | None = None
         self._discoveries: list[Discovery] = []
         self._context = investigation.context
         receipts = investigation.complaint.receipts
         self._receipt = receipt_scope(receipts)
+        self.adaptive = investigation.complaint.clues is not None or bool(investigation.complaint.observations)
+        self._clues = investigation.complaint.clues or Clues()
+        # Preserve complete merchant/amount discovery across retries. Exact refund
+        # references can instead anchor a purchase missing a bank-side order.
+        if self._receipt and not self._clues.refund_reference:
+            self.adaptive = False
+        self.purchase = purchase_scope(investigation.complaint) if self.adaptive else None
+        self.trace: RefundTrace | None = None
+        self.linked_ref: str | None = None
         self._transactions: dict[str, UUID] = {}
         self.payments: dict[str, PaymentEvidence] = {}
         self.disputes: dict[str, tuple[DisputeEvidence, ...]] = {}
@@ -145,9 +198,41 @@ class BankingTools:
     def discoveries(self) -> tuple[Discovery, ...]:
         return tuple(self._discoveries)
 
-    def _prepare(self, name: str, arguments: object) -> TransactionSearch | _Lookup | str:
+    def discovery_tools(self) -> list[interactions.FunctionParam]:
+        if not self.adaptive:
+            return [tool for tool in TOOLS if tool["name"] == SEARCH]
+        result = [SCOPED_SEARCH] if self.purchase else []
+        if self._clues.refund_reference:
+            result.extend(tool for tool in TOOLS if tool["name"] == TRACE)
+        return result
+
+    def planning_tools(self) -> list[interactions.FunctionParam]:
+        # Interpretation is a claim about the complaint, never a banking filter.
+        declarations = []
+        for tool in self.discovery_tools():
+            parameters = tool["parameters"]
+            props = dict(parameters["properties"])
+            props["interpretation"] = {
+                "type": "string", "enum": list(get_args(Interpretation)),
+                "description": "Optional reading of the customer report, independent of banking facts.",
+            }
+            declarations.append({**tool, "parameters": {**parameters, "properties": props}})
+        return declarations
+
+    def planning_arguments(self, arguments: object) -> dict | None:
+        if not isinstance(arguments, dict):
+            return None
+        args = arguments.copy()
+        if "interpretation" in args:
+            intent = args.pop("interpretation")
+            if intent not in get_args(Interpretation):
+                return None
+            self.interpretation = intent
+        return args
+
+    def _prepare(self, name: str, arguments: object) -> TransactionSearch | _Lookup | _Trace | str:
         """Return a frozen effective operation or a fixed rejection code."""
-        if name not in ("search_transactions", "get_payment_evidence", "get_existing_disputes"):
+        if name not in (SEARCH, TRACE, "get_payment_evidence", "get_existing_disputes"):
             return "unknown_function"
         if not isinstance(arguments, dict):
             return "invalid_arguments"
@@ -155,7 +240,16 @@ class BankingTools:
                                "receipt", "receipts", "investigation"}:
             return "protected_argument"
         receipt = self._receipt
-        if receipt is None:
+        if name == TRACE:
+            if not self._clues.refund_reference:
+                return "invalid_arguments"
+            try:
+                return _Trace.model_validate(arguments)
+            except ValidationError:
+                return "invalid_arguments"
+        if self.adaptive and name == SEARCH:
+            return self.purchase if self.purchase and not arguments else "invalid_arguments"
+        if receipt is None and not self.adaptive:
             return "receipt_scope_required"
         try:
             if name != "search_transactions":
@@ -164,6 +258,7 @@ class BankingTools:
         except (ValidationError, OverflowError):
             return "invalid_arguments"
 
+        assert receipt is not None
         merchant = _merchant_key(args.merchant_name) if args.merchant_name else None
         if not any((merchant, args.amount, args.merchant_order_reference)):
             return "invalid_arguments"
@@ -185,29 +280,30 @@ class BankingTools:
 
     def prepare_search(self, arguments: object) -> TransactionSearch | str:
         prepared = self._prepare("search_transactions", arguments)
-        assert not isinstance(prepared, _Lookup)
+        assert isinstance(prepared, (TransactionSearch, str))
         return prepared
+
+    def _alias(self, key: UUID) -> str:
+        for ref, value in self._transactions.items():
+            if key == value:
+                return ref
+        ref = f"txn_{len(self._transactions) + 1}"
+        self._transactions[ref] = key
+        return ref
 
     def _search_view(
         self, result: TransactionSearchResult, clues: TransactionSearch,
     ) -> dict[str, object]:
-        receipt = self._receipt
-        assert receipt is not None
         matches = []
-        references = {tx_id: ref for ref, tx_id in self._transactions.items()}
         fields = {"merchant_name", "amount", "currency", "initiated_at"}
         candidates = []
         for row in result.candidates:
             # Banking search uses substring matching. Filter before issuing references
             # and preserve its has_more flag even if only one visible match remains.
-            if (_merchant_key(row.merchant_name) != _merchant_key(receipt.merchant_name)
-                    or row.amount != receipt.amount):
+            if ((clues.merchant_name and _merchant_key(row.merchant_name) != _merchant_key(clues.merchant_name))
+                    or (clues.amount is not None and row.amount != clues.amount)):
                 continue
-            ref = references.get(row.transaction_id)
-            if ref is None:
-                ref = f"txn_{len(self._transactions) + 1}"
-                self._transactions[ref] = row.transaction_id
-                references[row.transaction_id] = ref
+            ref = self._alias(row.transaction_id)
             matches.append((ref, row))
             candidates.append({
                 "transaction_ref": ref, **row.model_dump(mode="json", include=fields),
@@ -223,6 +319,20 @@ class BankingTools:
         if isinstance(args, str):
             return {"error": args}
         try:
+            if isinstance(args, _Trace):
+                if self.trace is not None:
+                    return {"error": "repeated_search"}
+                if self._budget:
+                    self._budget.banking(search=True)
+                assert self._clues.refund_reference
+                self.trace = trace_refund_reference(
+                    db, self._context, self._clues.refund_reference, self._clues.promised_amount,
+                )
+                if self.trace.linked:
+                    self.linked_ref = self._alias(self.trace.linked)
+                return {"exact": self.trace.exact, "count": len(self.trace.candidates),
+                        "has_more": self.trace.has_more, "linked": bool(self.linked_ref)}
+
             if isinstance(args, TransactionSearch):
                 if self._budget is not None:
                     if any(d.clues == args for d in self._discoveries):

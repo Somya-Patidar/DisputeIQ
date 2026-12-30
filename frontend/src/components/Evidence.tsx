@@ -102,8 +102,37 @@ function EvidenceRow({ row, view }: { row: Rows[number]; view: Investigation }) 
 
 export function Evidence({ view }: { view: Investigation }) {
   const rows = evidenceRows(view)
+  const f = view.financial
+  const s = view.submitted
+  const bank = view.evidence?.filter(e => e.origin === 'bank') || []
   return <Card className="panel evidence">
     {view.context && <ComplaintContext context={view.context} />}
+    {s && (s.merchant || s.order_supplied || s.amount || s.purchase_date || s.promised_amount ||
+      s.refund_reference_supplied || s.observations.length > 0 || s.documents.length > 0) && <section className="ledger">
+      <h2>Submitted evidence</h2>
+      <small>Reported details · independently unverified</small>
+      <p>{[s.merchant, s.amount && inr(s.amount), s.purchase_date && s.purchase_date+' IST',
+        s.order_supplied && 'Order supplied', s.refund_reference_supplied && 'Refund reference supplied',
+        s.promised_amount && 'Promised '+inr(s.promised_amount)].filter(Boolean).join(' · ')}</p>
+      {s.observations.map((o,i) => <div key={i}><strong>{o.origin.slice(10)} · {o.kind.replaceAll('_',' ')}</strong>
+        <small>{ist(o.at)} {o.amount && ' · '+inr(o.amount)}</small></div>)}
+      {s.documents.map(d => <small key={d}>Reviewed PDF · {d}</small>)}
+    </section>}
+    {!!bank.length && <section className="ledger">
+      <h2>Banking movements</h2>
+      <small>{f?.association === 'candidate' ? 'Unconfirmed purchase match. ' : ''}Only posted entries affect the balance.</small>
+      {bank.map((e,i) => <div key={i} className="row">
+        <span><strong>{e.kind.replaceAll('_',' ')}</strong>{e.status && ' · '+e.status.toLowerCase().replaceAll('_',' ')}
+        <small>{ist(e.at)}</small></span>
+        {e.amount && <strong>{inr(e.amount)}</strong>}</div>)}
+    </section>}
+    {f && f.clock !== 'not_applicable' && <section className="ledger">
+      <h2>Recovery timing</h2>
+      <p>{f.clock === 'restored_receipt_unknown' ? 'Issuer receipt date unknown' :
+        f.clock === 'unverified' ? 'Timing unverified' : f.clock === 'open' ? 'Within reversal window' : 'Overdue review'}
+        {f.deadline && ' · Deadline '+f.deadline+' IST'}</p>
+      {f.late_posting && <p>Late posting needs separate review.</p>}
+    </section>}
     {rows.length > 0 && <section>
       <div className="evidence-title">
         <h2>Banking evidence</h2>
@@ -112,6 +141,6 @@ export function Evidence({ view }: { view: Investigation }) {
       {rows.map(row => <EvidenceRow key={row.number} row={row} view={view} />)}
     </section>}
     <Assessment view={view} rows={rows} />
-    {!rows.length && <p className="no-evidence muted">No banking evidence was returned for this investigation.</p>}
+    {!bank.length && !rows.length && <p className="no-evidence muted">No banking evidence was returned for this investigation.</p>}
   </Card>
 }

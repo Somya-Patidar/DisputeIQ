@@ -121,3 +121,84 @@ class Citation(BaseModel, frozen=True):
     @classmethod
     def saved(cls, out: InvestigationOutcome, fact: Fact) -> "Citation":
         return cls(ref=fact.ref, kind=fact.kind, basis=fact.basis, text=fact.text, events=_events(out, fact))
+
+
+class EvidenceEvent(BaseModel, frozen=True):
+    """Safe chronological evidence. Lifecycle observations are never ledger credits."""
+
+    origin: Literal["bank", "submitted_customer", "submitted_merchant", "submitted_processor"]
+    kind: str
+    at: Instant
+    amount: Money | None
+    status: str | None = None
+
+
+def financial_events(out: InvestigationOutcome) -> tuple[EvidenceEvent, ...]:
+    sources = out.sources
+    if not sources:
+        return ()
+    p = sources.payment
+    events = [EvidenceEvent(origin=f"submitted_{o.source}", kind=o.kind, at=o.observed_at, amount=o.amount)
+              for o in sources.observations]
+
+    def add(kind: str, at: Instant | None, amount: Money, status: str | None = None) -> None:
+        if at:
+            events.append(EvidenceEvent(origin="bank", kind=kind, at=at, amount=amount, status=status))
+
+    add("purchase_attempt", p.transaction.initiated_at, p.transaction.amount, p.transaction.processing_status)
+    for auth in dict.fromkeys(p.authorizations):
+        add("authorization_request", auth.requested_at, auth.amount, auth.status)
+        add("approval", auth.authorized_at, auth.amount)
+    for c in dict.fromkeys(p.clearings):
+        add("clearing", c.processed_at or c.received_at, c.amount, c.status)
+    for r in dict.fromkeys(p.reversals):
+        kind = "hold_release" if r.authorization_id else "reversal"
+        add(kind + "_initiated", r.initiated_at, r.amount)
+        add(kind + "_completed", r.completed_at, r.amount)
+        add(kind + "_failed", r.failed_at, r.amount)
+    for refund in dict.fromkeys(p.refunds):
+        add("refund_observed", refund.observed_at, refund.amount, refund.status)
+        add("refund_submitted", refund.initiated_at, refund.amount)
+        add("issuer_receipt", refund.issuer_received_at, refund.amount)
+        add("refund_failed", refund.failed_at, refund.amount)
+    for entry in dict.fromkeys(p.ledger_entries):
+        add("posted_debit" if entry.clearing_id else "posted_refund" if entry.refund_id else "posted_reversal",
+            entry.posted_at, entry.amount)
+    if sources.trace:
+        unlinked = {r.refund_id for r in sources.trace.candidates if not r.transaction_id}
+        for entry in dict.fromkeys(sources.trace.credits):
+            if entry.refund_id in unlinked:
+                add("unallocated_credit", entry.posted_at, entry.amount)
+    for dispute in out.dispute_sources:
+        add("prior_" + dispute.category.lower(), dispute.opened_at, dispute.disputed_amount, dispute.status)
+    return tuple(sorted(events, key=lambda e: e.at))
+
+
+class SubmissionSummary(BaseModel, frozen=True):
+    """Display submitted leads separately from ledger observations."""
+    merchant: str | None
+    purchase_date: str | None
+    amount: Money | None
+    promised_amount: Money | None
+    order_supplied: bool
+    refund_reference_supplied: bool
+    documents: tuple[str, ...]
+    observations: tuple[EvidenceEvent, ...]
+
+    @classmethod
+    def from_complaint(cls, complaint: Complaint) -> "SubmissionSummary":
+        from app.investigations.contracts import Clues
+
+        clues = complaint.clues or Clues()
+        docs = tuple(f"{kind} {i} · page {row.pdf.page} · SHA-256 {row.pdf.sha256}"
+                     for kind, rows in (("Receipt", complaint.receipts), ("Observation", complaint.observations))
+                     for i, row in enumerate(rows, 1) if row.pdf)
+        return cls(
+            merchant=_display(clues.merchant_name) if clues.merchant_name else None,
+            purchase_date=clues.purchase_date.isoformat() if clues.purchase_date else None,
+            amount=clues.amount, promised_amount=clues.promised_amount,
+            order_supplied=bool(clues.order_reference), refund_reference_supplied=bool(clues.refund_reference),
+            documents=docs, observations=tuple(EvidenceEvent(origin=f"submitted_{o.source}", kind=o.kind,
+                                                             at=o.observed_at, amount=o.amount)
+                                               for o in complaint.observations),
+        )

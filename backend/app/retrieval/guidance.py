@@ -2,7 +2,8 @@
 
 from typing import TYPE_CHECKING
 
-from app.investigations.policy_v4 import Event, PROVISIONS, Provision, Requirements, requirements_v4
+from app.investigations.policy_v5 import PROVISIONS, requirements_v5
+from app.investigations.policy_v4 import Event, Provision, Requirements, requirements_v4
 from app.retrieval.search import Retrieval
 
 if TYPE_CHECKING:
@@ -10,7 +11,8 @@ if TYPE_CHECKING:
 
 
 def requirements(out: "InvestigationOutcome", events: tuple[Event, ...]) -> Requirements:
-    # The current writer targets V4. Future revisions must preserve its reader.
+    if out.financial:
+        return requirements_v5(out, events)
     return requirements_v4(out, events)
 
 
@@ -19,13 +21,14 @@ class InapplicableEvidence(ValueError):
 
 
 def merge(req: Requirements, search: Retrieval) -> tuple[tuple[str, ...], tuple[Provision, ...]]:
-    """Allow only reviewed C1 provisions, independent of their semantic rank."""
+    """Allow only reviewed provisions, independent of their semantic rank."""
     eligible = req.query.context.eligible()
     parents = {p.id: p for p in search.eligible_parents if p.source in eligible}
     allowed = {}
     for code, item in PROVISIONS.items():
         p = parents.get(item.section_id)
         if (p and p.locator == item.locator and p.source.sha256 == item.sha256
+                and p.source.source_id == item.source_id and p.source.version == item.version
                 and (code in req.mandatory or code in ("1.2", "4.1"))):
             allowed[item.section_id] = item
     mandatory = [PROVISIONS[k].section_id for k in req.mandatory]

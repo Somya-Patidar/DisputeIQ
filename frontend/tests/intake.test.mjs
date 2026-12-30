@@ -100,3 +100,28 @@ test('recovers an ID from body or Location without echoing details or resubmitti
   await assert.rejects(submit(body), TypeError)
   assert.equal(fetch.mock.callCount(), 3)
 })
+
+test('keeps local dates, distinct confirmation states and reviewed provenance', () => {
+  const pdf = { sha256: 'f'.repeat(64), page: 2 }
+  const details = {
+    ...draft, clues: { amount: '25.20', purchase_date: '2026-01-09', order_reference: '  A  ' },
+    observations: ['confirmation_unknown', 'confirmation_not_received'].map(kind =>
+      ({ kind, source: 'merchant', observed_at: '2026-01-09T11:20', pdf })),
+  }
+  const c = prepare(details).input.complaint
+  assert.deepEqual(c.clues, { amount: '25.20', purchase_date: '2026-01-09', order_reference: 'A' })
+  assert.deepEqual(c.observations.map(o => o.kind), ['confirmation_unknown', 'confirmation_not_received'])
+  assert.equal(c.observations[0].observed_at, '2026-01-09T11:20:00+05:30')
+  assert.deepEqual(c.observations[0].pdf, pdf)
+  for (const clues of [{purchase_date:'2026-01-09T23:00:00Z'}, {promised_amount:'0.009'}]) {
+    assert.equal(prepare({...details, clues}).input, undefined)
+  }
+})
+
+test('continuation sends only additional evidence and never the parent customer or text', async t => {
+  const request = t.mock.method(globalThis, 'fetch', async () => Response.json(failed, {status:500}))
+  await submit({...body, complaint:{...body.complaint, clues:{order_reference:'NEW'}}}, id)
+  const [url, options] = request.mock.calls[0].arguments
+  assert.equal(url, '/api'+location+'/clarifications')
+  assert.deepEqual(JSON.parse(options.body), {receipts:[], payment_recognition:null, clues:{order_reference:'NEW'}})
+})

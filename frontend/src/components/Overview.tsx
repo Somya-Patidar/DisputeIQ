@@ -27,13 +27,13 @@ export function Security({ inline = false }: { inline?: boolean }) {
   </div>
 }
 
-export function Overview({ customer, receipts, recognition }: Draft) {
+export function Overview({ customer, receipts, recognition, observations }: Draft) {
   return <aside>
     <Card className="panel">
       <div className="scope">
         <CardArt />
-        <div>Investigation type</div>
-        <h2>Duplicate deduction</h2>
+        <div>Investigation scope</div>
+        <h2>Card purchases</h2>
         <p>Domestic Visa debit · INR</p>
       </div>
       <div className="overview">
@@ -48,6 +48,7 @@ export function Overview({ customer, receipts, recognition }: Draft) {
             ? { recognized: 'Recognized', unrecognized: 'Unrecognized', unsure: 'Unsure' }[recognition]
             : 'Not specified'}</dd></div>
           <div className="row"><dt>Receipts</dt><dd>{receipts.length} added</dd></div>
+          <div className="row"><dt>Observations</dt><dd>{observations?.length || 0} added</dd></div>
         </dl>
         <div className="snapshot flex items-center gap-3">
           <Icon name="calendar" size={21} />

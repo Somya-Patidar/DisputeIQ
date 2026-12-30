@@ -89,7 +89,10 @@ def _matches_bank(db: Connection, context: InvestigationContext, complaint: Comp
 def _assess(db: Connection, row: RowMapping) -> tuple[Complaint, DuplicateScope] | Withheld:
     if row["execution_status"] != "completed":
         return Withheld.NOT_COMPLETED
-    if not isinstance(row["outcome"], dict) or row["outcome"].get("version") != "v4":
+    saved = row["outcome"]
+    if not isinstance(saved, dict) or not (
+        saved.get("version") == "v4" or saved.get("version") == "v5" and saved.get("kind") == "duplicate"
+    ):
         return Withheld.UNSUPPORTED_VERSION
     context = InvestigationContext(customer_id=row["customer_id"], employee_id=row["employee_id"],
                                    effective_at=row["effective_at"])
@@ -150,6 +153,10 @@ def proposal_contents(db: Connection, row: RowMapping) -> tuple[DuplicateScope, 
 
     # Normalize submitted timestamps and INR scale. Execution counters are not evidence.
     submitted = complaint.model_dump(mode="json")
+    # Previously approved V4 digests predate the optional discovery fields.
+    for key in ("observations", "clues"):
+        if key not in row["complaint"]:
+            submitted.pop(key)
     submitted["receipts"][0]["amount"] = format(scope.amount, ".2f")
     outcome = row["outcome"].copy()
     outcome.pop("metrics")

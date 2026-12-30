@@ -10,7 +10,8 @@ from migrations.database import MIGRATOR
 BANKING_REVISION = "716314628ebb"
 INVESTIGATION_REVISION = "bad661726a74"
 POLICY_REVISION = "e493a27b19df"
-APPROVAL_REVISION = "af52c7ea1012"
+M5_REVISION = "af52c7ea1012"
+APPROVAL_REVISION = "b62caf1106b2"
 CHECKPOINT_TABLES = {"checkpoints", "checkpoint_migrations", "checkpoint_blobs", "checkpoint_writes"}
 ACTION_REVISION = "7be19f04c2ad"
 ACTION_TABLES = {"action_proposals", "action_decisions", "action_audit_events",
@@ -33,6 +34,7 @@ def check_test_schema(connection: Connection, *, downgrade: bool) -> None:
     expected = {
         (): set(),
         (BANKING_REVISION,): set(BANKING_TABLES),
+        (M5_REVISION,): set(Base.metadata.tables) | CHECKPOINT_TABLES,
         (APPROVAL_REVISION,): set(Base.metadata.tables) | CHECKPOINT_TABLES,
         (ACTION_REVISION,): set(BANKING_TABLES) | {"investigations"} | POLICY_TABLES | ACTION_TABLES,
         (POLICY_REVISION,): set(BANKING_TABLES) | {"investigations"} | POLICY_TABLES,

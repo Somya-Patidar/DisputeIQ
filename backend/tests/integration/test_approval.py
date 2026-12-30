@@ -292,3 +292,17 @@ def test_inconsistent_approval_fails_closed(client, runtime, payload):
     assert client.post(url + "/run").json()["status"] == "failed"
     with runtime.connect() as db:
         assert not count(db, DisputeRegistration)
+
+
+@pytest.mark.parametrize("development", [("F8", 3, True)], indirect=True)
+def test_v5_redirected_retry_approval_replay(client, runtime, payload, provider):
+    view = start(client, payload)
+    assert record(runtime)["outcome"]["version"] == "v5"
+    calls = provider.call_count
+    provider.side_effect = AssertionError
+    first = decide(client, view)
+    assert first.status_code == 200 and first.json()["status"] == "executed"
+    assert decide(client, view).json() == first.json()
+    with runtime.connect() as db:
+        assert count(db, DisputeRegistration) == 1 and count(db, RegisteredPayment) == 2
+    assert provider.call_count == calls

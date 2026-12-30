@@ -259,13 +259,13 @@ def _reconcile(payment: PaymentEvidence, receipt: Receipt | None, *, paired: boo
     )
 
 
-def outstanding_hold(payment: PaymentEvidence, cutoff: datetime) -> Decimal | None:
+def outstanding_hold(payment: PaymentEvidence, cutoff: datetime, *, allow_unknown_response: bool = False) -> Decimal | None:
     """A scheduled expiry alone cannot establish release. Captures never post twice here."""
     tx = payment.transaction
     auths = _unique(payment.authorizations, lambda a: a.authorization_id)
     clearings = _unique(payment.clearings, lambda c: c.clearing_id)
     reversals = _unique(payment.reversals, lambda r: r.reversal_id)
-    if (not auths or tx.processing_status != "APPROVED"
+    if (not auths or (tx.processing_status != "APPROVED" and not (allow_unknown_response and tx.processing_status == "UNKNOWN"))
             or any(c.authorization_id not in auths or c.transaction_id != tx.transaction_id
                    or c.status not in ("ACCEPTED", "REJECTED", "RECEIVED") for c in clearings.values())
             or any(r.authorization_id is not None and r.authorization_id not in auths

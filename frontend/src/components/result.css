@@ -204,3 +204,13 @@
 .action-history { margin-top: 16px; border-top: 1px solid var(--line); font-size: 13px; }
 .action-history summary { padding-top: 14px; color: var(--primary); font-weight: 560; }
 .action-history li { border-left: 2px solid #c6d8fa; padding-left: 12px; margin-top: 12px; }
+.case .finding.payment { display: grid; gap: 18px; grid-template-columns: minmax(0,1fr); }
+.finding.payment dl { max-width: 100%; display:grid; grid-template-columns: repeat(auto-fit,minmax(min(154px,100%),1fr)); gap: 16px; }
+.finding.payment dl div { padding: 0 0 0 12px; border-left: 2px solid #d5e4ff; }
+.finding.payment dd { font-size: 21px; }
+.ledger { padding: 20px var(--pad); }
+.ledger > div { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--line); }
+.ledger strong { display:inline-block; }
+.ledger strong::first-letter { text-transform: uppercase; }
+.ledger small { margin-top: 3px; }
+.case .notice a { text-decoration: underline; color: var(--primary); }

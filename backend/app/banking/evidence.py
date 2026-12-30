@@ -192,11 +192,7 @@ def _snapshot(
             row["status"] = None
     posted = {e["refund_id"] for e in postings}
     for row in refunds:
-        mask_later(row, "issuer_received_at", "failed_at")
-        if (row["status"] == "POSTED" and row["refund_id"] not in posted
-                or row["status"] == "FAILED" and not row["failed_at"]
-                or row["status"] == "ISSUER_RECEIVED" and not row["issuer_received_at"]):
-            row["status"] = None
+        mask_refund(row, cutoff, posted)
 
     # There is no response timestamp for a decline or failure on the payment attempt.
     if transaction["processing_status"] in ("DECLINED", "FAILED") or (
@@ -207,3 +203,14 @@ def _snapshot(
         transaction=transaction, authorizations=auths, clearings=clearings,
         reversals=reversals, refunds=refunds, ledger_entries=postings,
     ))
+
+
+def mask_refund(row: dict, cutoff: datetime, posted: set[UUID | None]) -> None:
+    """Use identical historical visibility for both purchase and reference reads."""
+    for field in ("issuer_received_at", "failed_at"):
+        if row[field] is not None and row[field] > cutoff:
+            row[field] = row["status"] = None
+    if (row["status"] == "POSTED" and row["refund_id"] not in posted
+            or row["status"] == "FAILED" and not row["failed_at"]
+            or row["status"] == "ISSUER_RECEIVED" and not row["issuer_received_at"]):
+        row["status"] = None

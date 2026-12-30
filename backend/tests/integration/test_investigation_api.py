@@ -2,7 +2,8 @@
 
 import json
 import os
-from dataclasses import replace
+import re
+from dataclasses import asdict, replace
 from decimal import Decimal
 from unittest.mock import Mock, patch
 from uuid import UUID, uuid4
@@ -33,6 +34,7 @@ from scripts.generation.dataset import Observation, generate_dataset
 from app.investigations.contracts import EMPLOYEE_ID, InvestigationContext
 from app.agent.graph import M2_SNAPSHOT
 from scripts.generation.load import OPTIONS
+from scripts.generation.refunds import MerchantMessage
 from scripts.generation.validate import fingerprint
 
 pytestmark = [pytest.mark.integration, pytest.mark.banking]
@@ -49,22 +51,62 @@ def snapshot():
 @pytest.fixture(scope="module")
 def development(snapshot, request):
     data = snapshot
+    discovery = False
     if hasattr(request, "param"):
-        scenario, index = request.param
+        scenario, index, *full = request.param
         # Test selection only. The graph sees the same customer and complaint fields as POST.
         keys = [k for k, meta in data.private.items() if meta.answer.scenario == scenario]
         assert len(keys) == 16
         key = keys[index]
         source = data.complaints[key]
-        # The approved adapter verifies one receipt at a time against customer-owned attempts.
-        inputs = [_project(replace(data, complaints={key: replace(source, evidence=(item,))}), key)
-                  for item in source.evidence if isinstance(item, GeneratedReceipt)]
-        statements = [item.text for item in source.evidence if isinstance(item, Observation)
-                      and item.source == "customer" and item.recorded_at <= M2_SNAPSHOT]
-        case = InvestigationInput(context=InvestigationContext(customer_id=source.customer_id,
-            employee_id=EMPLOYEE_ID, effective_at=M2_SNAPSHOT), complaint=Complaint(
-            text=" ".join([source.text, *statements]), receipts=tuple(item.complaint.receipts[0] for item in inputs),
-        ))
+        discovery = scenario.startswith(("F", "R"))
+        if discovery:
+            # Only customer-facing text and submitted advice supply the clues.
+            match = re.search(r"INR ([0-9.]+) at (.+) on \d{4}-", source.text)
+            assert match
+            clues = {"merchant_name": match[2], "amount": match[1]}
+            for item in source.evidence:
+                if isinstance(item, MerchantMessage) and item.refund_reference:
+                    clues.update(refund_reference=item.refund_reference, promised_amount=str(item.amount))
+            receipts, observations = [], []
+            if full:
+                for item in source.evidence:
+                    if isinstance(item, GeneratedReceipt):
+                        receipts.append(asdict(item))
+                    elif isinstance(item, MerchantMessage):
+                        kind = {"APPROVED": "refund_approved", "SUBMITTED": "refund_initiated",
+                                "NOT_SUBMITTED": "refund_not_submitted", "PROMISED": "refund_promised",
+                                "OFFERED": "refund_contested"}[item.event]
+                        observations.append(dict(source="merchant", observed_at=item.recorded_at, kind=kind,
+                                            amount=item.amount, order_reference=item.order_reference, currency="INR"))
+                        if item.event in ("APPROVED", "PROMISED"):
+                            clues["promised_amount"] = str(item.amount)
+                    elif isinstance(item, Observation) and item.source == "payment log":
+                        observations.append(dict(source="processor", kind="timeout", observed_at=item.recorded_at))
+                    elif isinstance(item, Observation) and item.source == "merchant":
+                        if "Order " in item.text:
+                            order = item.text.rsplit("Order ", 1)[1].rstrip(".")
+                            clues["order_reference"] = order
+                            observations.append(dict(source="merchant", kind="fulfilment_failed",
+                                                     observed_at=item.recorded_at, order_reference=order))
+                        else:
+                            observations.append(dict(source="merchant", kind="confirmation_unknown",
+                                                     observed_at=item.recorded_at))
+            statements = [o.text for o in source.evidence if isinstance(o, Observation) and o.source == "customer"]
+            case = InvestigationInput(context=InvestigationContext(customer_id=source.customer_id,
+                employee_id=EMPLOYEE_ID, effective_at=M2_SNAPSHOT),
+                complaint=Complaint(text=" ".join([source.text, *statements]), clues=clues,
+                                    receipts=receipts, observations=observations))
+        else:
+            # The approved adapter verifies one receipt at a time against customer-owned attempts.
+            inputs = [_project(replace(data, complaints={key: replace(source, evidence=(item,))}), key)
+                      for item in source.evidence if isinstance(item, GeneratedReceipt)]
+            statements = [item.text for item in source.evidence if isinstance(item, Observation)
+                          and item.source == "customer" and item.recorded_at <= M2_SNAPSHOT]
+            case = InvestigationInput(context=InvestigationContext(customer_id=source.customer_id,
+                employee_id=EMPLOYEE_ID, effective_at=M2_SNAPSHOT), complaint=Complaint(
+                text=" ".join([source.text, *statements]), receipts=tuple(item.complaint.receipts[0] for item in inputs),
+            ))
     else:
         case = development_input(development_only=True)
     bank = data.banking
@@ -79,9 +121,12 @@ def development(snapshot, request):
     tx_ids = {tx.transaction_id for tx in transactions}
     merchants = {tx.merchant_id for tx in transactions}
     rows = [customer, card, *transactions, *(m for m in bank["merchants"] if m.merchant_id in merchants)]
-    for name in ("authorizations", "clearing_records", "reversals", "refunds", "disputes"):
+    for name in ("authorizations", "clearing_records", "reversals", "disputes"):
         rows.extend(r for r in bank[name] if r.transaction_id in tx_ids)
-    refunds = {r.refund_id for r in bank["refunds"] if r.transaction_id in tx_ids}
+    visible = [r for r in bank["refunds"] if r.transaction_id in tx_ids
+               or (discovery and r.transaction_id is None and r.card_id == card.card_id)]
+    rows.extend(visible)
+    refunds = {r.refund_id for r in visible}
     rows.extend(e for e in bank["ledger_entries"] if e.transaction_id in tx_ids or e.refund_id in refunds)
     return case, rows
 
@@ -200,6 +245,16 @@ def provider(runtime, development, policy_search, monkeypatch):
         with runtime.connect() as db:
             assert db.scalars(select(TABLE.c.id).where(TABLE.c.execution_status == "running")).one()
         if "tools" in options:
+            # Follow the available evidence. Never supply a financial or routing label.
+            tools = {t["name"]: t for t in options["tools"]}
+            if "trace_refund_reference" in tools or "amount" not in tools["search_transactions"]["parameters"]["properties"]:
+                trace = "trace_refund_reference" in tools and len(options["input"]) == 1
+                return interactions.Interaction.model_validate({
+                    "status": "requires_action", "steps": [{
+                        "type": "function_call", "name": "trace_refund_reference" if trace else "search_transactions",
+                        "id": str(len(options["input"])), "arguments": {"refund_ref": "refund_1"} if trace else {},
+                    }],
+                })
             return interactions.Interaction.model_validate({
                 "status": "requires_action", "steps": [{
                     "type": "function_call", "name": "search_transactions", "id": "private_call",
@@ -431,6 +486,8 @@ def test_other_employee(client, runtime, development, provider):
         ).returning(TABLE.c.id))
     response = client.get(f"/investigations/{key}")
     assert response.status_code == 404 and response.json() == client.get(f"/investigations/{uuid4()}").json()
+    assert client.post(f"/investigations/{key}/clarifications", json={
+        "payment_recognition": "recognized"}).status_code == 404
     with pytest.raises(service.PersistenceError):
         service._finish(runtime, key, failure="execution_failed")
     assert record(runtime)["execution_status"] == "running"
@@ -708,3 +765,418 @@ def test_v4_get_independent_of_current_policy(client, runtime, payload, provider
         db.execute(TABLE.update().where(TABLE.c.id == row["id"]).values(outcome=damaged))
     assert client.get(response.headers["location"]).status_code == 503
     assert record(runtime)["outcome"] == damaged
+
+
+@pytest.mark.parametrize("first", ["search_transactions", "trace_refund_reference"])
+def test_adaptive_discovery_isolated_reload(client, runtime, payload, provider, first):
+    receipt = payload["complaint"]["receipts"][0]
+    payload["complaint"] = {
+        "text": "The payment failed, then the store sent a refund notice.",
+        "clues": {"merchant_name": receipt["merchant_name"], "amount": receipt["amount"],
+                  "refund_reference": "private-reference"},
+    }
+    checked_out = []
+    event.listen(runtime, "checkout", lambda *args: checked_out.append(True))
+    event.listen(runtime, "checkin", lambda *args: checked_out.pop())
+    calls = ["search_transactions", "trace_refund_reference"]
+    if first == calls[1]:
+        calls.reverse()
+
+    def respond(**options):
+        assert not checked_out
+        assert "private-reference" not in str(options)
+        index = provider.call_count - 1
+        name = calls[index]
+        if index:
+            observation = json.loads(options["input"][-1]["result"])
+            assert observation["remaining"] == [name]
+            assert observation["count"] == int(first == "search_transactions")
+        return interactions.Interaction.model_validate({
+            "status": "requires_action", "steps": [{
+                "type": "function_call", "name": name, "id": str(index),
+                "arguments": {} if name == "search_transactions" else {"refund_ref": "refund_1"},
+            }],
+        })
+
+    provider.side_effect = respond
+    response = client.post("/investigations", json=payload)
+    assert response.status_code == 201
+    body = response.json()
+    assert body["action"] is body["policy"] is None and body["routing"]["action"] == "clarify"
+    assert body["result"]["net_deduction"] is body["result"]["outstanding_excess"] is None
+    assert body["discovery"]["operations"] == calls
+    assert body["discovery"]["checked_payment"] and body["discovery"]["missing"] == [
+        "refund_trace", "order_confirmation",
+    ]
+    assert "private-reference" not in response.text
+    stored = record(runtime)["outcome"]
+    assert stored["version"] == "discovery_v1" and "private-reference" not in str(stored)
+    assert stored["metrics"]["tool_executions"] == 4
+    assert stored["metrics"]["logical_calls"] == stored["metrics"]["api_attempts"] == 2
+    assert client.get(response.headers["location"]).json() == body
+    assert provider.call_count == 2
+
+
+@pytest.mark.parametrize("development,expected", [
+    (("F1", 0), (None, False, 0, 1)),
+    (("F3", 0), (None, False, 0, 1)),
+    (("R5", 0), (True, True, 0, 1)),
+    (("R7", 0), (False, False, 1, 2)),
+], indirect=["development"])
+def test_discovery_development_examples(client, runtime, payload, provider, expected):
+    def choose(**options):
+        names = {t["name"] for t in options["tools"]}
+        first = provider.call_count == 1
+        trace = first and "trace_refund_reference" in names
+        if not first:
+            assert json.loads(options["input"][-1]["result"])["remaining"] == ["search_transactions"]
+        return interactions.Interaction.model_validate({
+            "status": "requires_action", "steps": [{
+                "type": "function_call", "name": "trace_refund_reference" if trace else "search_transactions",
+                "id": f"op{provider.call_count}", "arguments": {"refund_ref": "refund_1"} if trace else {},
+            }],
+        })
+
+    provider.side_effect = choose
+    response = client.post("/investigations", json=payload)
+    assert response.status_code == 201
+    body = response.json()
+    observed = body["discovery"]
+    assert observed["checked_payment"]
+    assert (observed["exact_reference"], observed["linked_refund"],
+            observed["unallocated_credits"], provider.call_count) == expected
+    if expected[1]:
+        assert body["financial"]["movement"] == "refund_failed"
+        assert body["result"]["net_deduction"] == payload["complaint"]["clues"]["amount"]
+    else:
+        assert body["result"]["net_deduction"] is None
+    assert body["result"]["outstanding_excess"] is body["action"] is None
+    assert client.post(response.headers["location"] + "/run").json() is None
+    assert client.get(response.headers["location"]).json() == body
+    assert provider.call_count == expected[-1]
+
+
+@pytest.mark.parametrize("development", [
+    (code, i, True) for code in [*(f"F{n}" for n in range(1, 9)), *(f"R{n}" for n in range(1, 10))]
+    for i in range(16)
+], indirect=True)
+def test_financial_development(client, runtime, payload, provider, development, request, snapshot):
+    response = client.post("/investigations", json=payload)
+    assert response.status_code == 201
+    view = response.json()
+    assert client.get(response.headers["location"]).json() == view
+    assert provider.call_count <= 4 and view["action"] is None
+    # Expectations stay exclusively in the test, after the real POST and GET.
+    code, index, _ = request.node.callspec.params["development"]
+    expected = [m.answer for m in snapshot.private.values() if m.answer.scenario == code][index]
+    f, result = view["financial"], view["result"]
+    assert record(runtime)["outcome"]["version"] == "v5"
+    assert view["policy"]["citations"] and view["policy"]["failure"] in (None, "incomplete_evidence")
+    if code == "F8":
+        assert Decimal(result["outstanding_excess"]) == expected.excess
+        assert Decimal(result["net_deduction"]) == expected.net
+        assert view["routing"]["action"] == "financial_review"
+        return
+    assert f and f["deadline"] is None and f["clock"] != "overdue"
+    assert Decimal(f["gross_posted_debits"]) == expected.posted
+    assert Decimal(f["posted_reversal_credits"]) == expected.reversal_credit
+    assert Decimal(f["outstanding_hold"]) == getattr(expected, "held", Decimal("0"))
+    assert result["outstanding_excess"] is None
+    if code in ("F1", "F2", "F3", "F4", "F5", "F6"):
+        assert f["association"] == "candidate" and result["net_deduction"] is None
+        assert view["routing"]["action"] == "clarify"
+        return
+    assert f["association"] == "linked"
+    if code == "R7":
+        assert Decimal(f["unallocated_credits"]) == expected.unmatched
+        assert result["net_deduction"] is f["refund_balance"] is None
+        assert view["routing"]["action"] == "clarify"
+        return
+    assert Decimal(result["net_deduction"]) == expected.net
+    assert view["routing"]["action"] == ("manual_review" if code == "R8" else "financial_review")
+    if code.startswith("R"):
+        assert Decimal(f["posted_refund_credits"]) == expected.refund_credit
+        if expected.entitlement is not None:
+            assert Decimal(f["expected_refund"]) == expected.entitlement
+            assert Decimal(f["refund_balance"]) == expected.outstanding
+        else:
+            assert f["refund_balance"] is None
+
+
+@pytest.mark.parametrize("development", [("R4", 1, True)], indirect=True)
+def test_v5_evidence_get_without_replay(client, payload, runtime, provider, policy_search, monkeypatch):
+    reply = client.post("/investigations", json=payload)
+    assert reply.status_code == 201
+    body = reply.json()
+    events = body["evidence"]
+    assert any(e["origin"] == "submitted_merchant" and e["kind"] == "refund_approved" for e in events)
+    assert sum(e["kind"] == "posted_refund" for e in events) >= 2
+    stored = record(runtime)
+    saved = stored["outcome"]
+    assert serialize_outcome(deserialize_outcome(saved)) == saved
+    assert str(saved["sources"]["payment"]["transaction"]["transaction_id"]) not in reply.text
+    assert payload["complaint"]["clues"]["refund_reference"] not in reply.text
+    provider.reset_mock()
+    policy_search.reset_mock()
+    monkeypatch.setattr(service, "run_investigation", Mock(side_effect=AssertionError))
+    monkeypatch.setattr(recommend, "requirements", Mock(side_effect=AssertionError))
+    assert client.get(reply.headers["location"]).json() == body
+    assert client.post(reply.headers["location"] + "/run").json() is None
+    provider.assert_not_called()
+    policy_search.search.assert_not_called()
+    saved["financial"]["refund_balance"] = "0.00"
+    with runtime.begin() as db:
+        db.execute(TABLE.update().where(TABLE.c.id == stored["id"]).values(outcome=saved))
+    assert client.get(reply.headers["location"]).status_code == 503
+
+
+@pytest.mark.parametrize("development", [("R2", 0, True)], indirect=True)
+def test_v5_retrieval_failure_keeps_postings(client, payload, runtime, policy_search):
+    policy_search.search.side_effect = RuntimeError("private")
+    response = client.post("/investigations", json=payload)
+    assert response.status_code == 201 and "private" not in response.text
+    view = response.json()
+    assert view["policy"]["failure"] == "retrieval_failed" and not view["policy"]["citations"]
+    assert Decimal(view["result"]["net_deduction"]) == Decimal(payload["complaint"]["clues"]["amount"])
+    assert view["financial"]["deadline"] is None and view["action"] is None
+    assert client.get(response.headers["location"]).json() == view
+
+
+class TestCheckoutEvidence:
+    """Independent receipt-free purchases. No generated labels or expected answers in intake."""
+
+    @pytest.fixture
+    def development(self, request):
+        from datetime import UTC, datetime, timedelta
+        from app.db.models import Authorization, Card, ClearingRecord, LedgerEntry, Merchant, Reversal
+
+        day, captured, reversal, reports, anchor = request.param
+        start = datetime(2026, 1, day, 6, tzinfo=UTC)
+        price = Decimal("615.40")
+        order = "SHOP-283"
+        customer = Customer(customer_id=uuid4(), full_name="Demo Customer", created_at=start - timedelta(days=40))
+        card = Card(card_id=uuid4(), customer_id=customer.customer_id, last_four="1122", network="VISA",
+                    card_type="DEBIT", status="ACTIVE", issued_at=start - timedelta(days=30))
+        merchant = Merchant(merchant_id=uuid4(), merchant_name="Demo Books", country_code="IN")
+        tx = Transaction(transaction_id=uuid4(), card_id=card.card_id, merchant_id=merchant.merchant_id,
+                         merchant_order_reference=order if anchor != "absent" else None, amount=price,
+                         currency="INR", channel="ECOMMERCE", initiated_at=start,
+                         processing_status="UNKNOWN" if "timeout" in reports else "APPROVED")
+        common = dict(transaction_id=tx.transaction_id, amount=price)
+        auth = Authorization(**common, authorization_id=uuid4(), status="CAPTURED" if captured else "APPROVED",
+                             requested_at=start, authorized_at=start + timedelta(seconds=1))
+        rows = [customer, card, merchant, tx, auth]
+        if captured:
+            clearing = ClearingRecord(**common, clearing_id=uuid4(), authorization_id=auth.authorization_id,
+                                      status="ACCEPTED", received_at=start + timedelta(minutes=10),
+                                      processed_at=start + timedelta(minutes=11))
+            rows += [clearing, LedgerEntry(**common, entry_id=uuid4(), clearing_id=clearing.clearing_id,
+                                           direction="DEBIT", posted_at=start + timedelta(minutes=12))]
+            if reversal:
+                credit = start + timedelta(days=1) if reversal == "COMPLETED" else None
+                rev = Reversal(**common, reversal_id=uuid4(), clearing_id=clearing.clearing_id,
+                               status=reversal, initiated_at=start + timedelta(hours=1), completed_at=credit)
+                rows.append(rev)
+                if credit:
+                    rows.append(LedgerEntry(**common, entry_id=uuid4(), reversal_id=rev.reversal_id,
+                                            direction="CREDIT", posted_at=credit + timedelta(minutes=1)))
+        complaint = Complaint(
+            text="The checkout stalled while I was buying books. Can you check what happened?",
+            clues=dict(merchant_name=merchant.merchant_name, amount=price, purchase_date=start.date(),
+                       order_reference=order if anchor == "explicit" else None),
+            observations=[dict(source="processor" if kind in ("non_customer_failure", "timeout") else "merchant",
+                               kind=kind, order_reference=order if anchor != "absent" else None,
+                               observed_at=start + timedelta(seconds=15)) for kind in reports],
+        )
+        return InvestigationInput(context=InvestigationContext(customer_id=customer.customer_id,
+            employee_id=EMPLOYEE_ID, effective_at=M2_SNAPSHOT), complaint=complaint), rows
+
+    qualified = ("confirmation_not_received", "non_customer_failure")
+
+    @pytest.mark.parametrize("development,movement,net,hold,clock,action", [
+        ((9, False, None, (), "explicit"), "authorization_hold", "0", "615.40", "not_applicable", "financial_review"),
+        ((9, False, None, ("timeout",), "observation"), "timeout_after_approval", "0", "615.40",
+         "not_applicable", "financial_review"),
+        ((7, True, None, qualified, "observation"), "posted_debit", "615.40", "0", "open", "financial_review"),
+        ((7, True, "COMPLETED", (), "explicit"), "payment_reversed", "0", "0", "not_applicable", "financial_review"),
+        ((5, True, "PENDING", qualified, "explicit"), "reversal_pending", "615.40", "0", "open", "financial_review"),
+        ((4, True, "PENDING", qualified, "explicit"), "reversal_pending", "615.40", "0", "overdue", "manual_review"),
+        ((4, True, "COMPLETED", qualified, "explicit"), "payment_reversed", "0", "0",
+         "restored_receipt_unknown", "clarify"),
+        ((4, True, "PENDING", ("confirmation_unknown", "non_customer_failure"), "explicit"),
+         "reversal_pending", "615.40", "0", "unverified", "clarify"),
+        ((4, True, "PENDING", qualified, "absent"), "reversal_pending", None, "0", "unverified", "clarify"),
+        ((9, False, None, (), "none"), "authorization_hold", None, "615.40", "not_applicable", "clarify"),
+    ], indirect=["development"])
+    def test_checkout(self, client, payload, provider, policy_search, movement, net, hold, clock, action):
+        from app.retrieval.corpus import SOURCES
+
+        parents = tuple(Parent(p.section_id, source, p.locator, "Synthetic", p.locator, p.authority, ())
+                        for p in recommend.PROVISIONS.values() for source in SOURCES if source.source_id == p.source_id)
+        policy_search.search.return_value = Retrieval("rrf", (), parents, len(parents), "no_matches")
+        response = client.post("/investigations", json=payload)
+        assert response.status_code == 201
+        body = response.json()
+        f = body["financial"]
+        assert body["routing"]["action"] == action and body["action"] is None
+        assert f["movement"] == movement and f["clock"] == clock
+        assert Decimal(f["outstanding_hold"]) == Decimal(hold)
+        assert f["net_deduction"] == body["result"]["net_deduction"]
+        assert (Decimal(f["net_deduction"]) if net else f["net_deduction"]) == (Decimal(net) if net else None)
+        qualified = clock in ("open", "overdue", "restored_receipt_unknown")
+        assert ("tat_card" in {p["code"] for p in body["policy"]["citations"]}) == qualified
+        if qualified:
+            assert Decimal(f["recoverable"]) == Decimal(net)
+        else:
+            assert f["deadline"] is f["recoverable"] is None
+        calls = provider.call_count
+        assert client.get(response.headers["location"]).json() == body
+        assert provider.call_count == calls
+
+    @pytest.mark.parametrize("development", [(9, True, None, (), "none")], indirect=True)
+    def test_continue_once(self, client, payload, provider, runtime):
+        first = client.post("/investigations", json=payload)
+        assert first.status_code == 201
+        initial = first.json()
+        assert initial["financial"]["association"] == "candidate"
+        path = first.headers["location"]
+        url = path + "/clarifications"
+        original = record(runtime)
+        for change in ({"customer_id": str(uuid4())}, {"employee_id": str(uuid4())}, {"text": "different"}):
+            assert client.post(url, json=change).status_code == 422
+        assert client.post(url, json={"clues": {"amount": "30"}}).status_code == 409
+        assert client.post(url, json={}).status_code == 409
+        assert client.post(url, json={"clues": {"order_reference": "wrong-order"}}).status_code == 409
+        assert client.post("/investigations", json={**payload, "complaint": {
+            **payload["complaint"], "parent_id": initial["id"]}}).status_code == 422
+        assert record(runtime) == original
+        extra = {"observations": [{"source": "merchant", "kind": "payment_confirmed",
+                                  "order_reference": "SHOP-283", "observed_at": "2026-01-09T07:00:00Z",
+                                  "pdf": {"sha256": "a"*64, "page": 1}}]}
+        child = client.post(url, json=extra)
+        assert child.status_code == 201
+        view = child.json()
+        assert view["id"] != initial["id"] and view["parent_id"] == initial["id"]
+        assert view["submitted"]["documents"] and view["result"]["net_deduction"] == "615.40"
+        assert view["financial"]["association"] == "linked" and view["routing"]["action"] == "financial_review"
+        calls = provider.call_count
+        assert client.post(url, json=extra).json() == view
+        assert client.post(url, json={"clues": {"order_reference": "SHOP-283"}}).status_code == 409
+        assert client.get(path).json() == {**initial, "continuation_id": view["id"]}
+        assert client.get(child.headers["location"]).json() == view
+        assert provider.call_count == calls
+        with runtime.connect() as db:
+            assert db.execute(select(TABLE).where(TABLE.c.id == original["id"])).mappings().one() == original
+            assert db.scalar(select(func.count()).select_from(TABLE)) == 2
+
+    @pytest.mark.parametrize("development", [(9, True, None, (), "absent")], indirect=True)
+    def test_no_order_requires_operations(self, client, payload, provider):
+        first = client.post("/investigations", json=payload)
+        assert first.json()["clarification"][0]["source"] == "operations"
+        count = provider.call_count
+        response = client.post(first.headers["location"] + "/clarifications",
+                               json={"clues": {"order_reference": "SHOP-283"}})
+        assert response.status_code == 409 and provider.call_count == count
+
+
+@pytest.mark.parametrize("development", [("R7", 0, True)], indirect=True)
+def test_unallocated_followup_needs_bank_trace(client, payload, runtime, provider):
+    first = client.post("/investigations", json=payload)
+    assert first.status_code == 201
+    url = first.headers["location"] + "/clarifications"
+    assert first.json()["clarification"][0]["source"] == "refund_trace"
+    provider.reset_mock()
+    second = client.post(url, json={"clues": {"refund_reference": "different-unverified-reference"}})
+    assert second.status_code == 201
+    body = second.json()
+    assert body["financial"]["refund_balance"] is body["result"]["net_deduction"] is None
+    assert body["financial"]["unallocated_credits"] == first.json()["financial"]["unallocated_credits"]
+    assert body["clarification"][0]["source"] == "operations"
+    calls = provider.call_count
+    assert client.post(second.headers["location"] + "/clarifications", json={
+        "clues": {"order_reference": "unverified"}}).status_code == 409
+    assert provider.call_count == calls
+
+
+def test_continuation_cannot_reopen_registration(client, payload, provider):
+    payload["complaint"]["receipts"][0]["pdf"] = {"sha256": "a"*64, "page": 1}
+    first = client.post("/investigations", json=payload)
+    assert first.status_code == 201
+    assert first.json()["submitted"]["documents"]
+    assert "a"*64 not in str(provider.call_args_list)
+    calls = provider.call_count
+    assert client.post(first.headers["location"] + "/clarifications", json={
+        "payment_recognition": "recognized"}).status_code == 409
+    assert client.get(first.headers["location"]).json() == first.json()
+    assert provider.call_count == calls
+
+
+class TestClarificationReview:
+    development = TestCheckoutEvidence.development
+
+    @pytest.mark.parametrize("development", [(7, True, None, TestCheckoutEvidence.qualified, "explicit")], indirect=True)
+    def test_withheld_policy_amount_is_absent_from_guidance(self, client, payload, policy_search):
+        policy_search.search.side_effect = RuntimeError
+        response = client.post("/investigations", json=payload)
+        assert response.status_code == 201
+        view = response.json()
+        assert view["financial"]["recoverable"] is None
+        assert view["result"]["net_deduction"] == "615.40"
+        assert "Unrestored debit" not in view["explanation"]
+        assert view["policy"]["finding"] == view["explanation"]
+        assert client.get(response.headers["location"]).json() == view
+
+    @pytest.mark.parametrize("development", [(9, True, None, (), "none")], indirect=True)
+    def test_in_flight_and_conflicting_retries(self, client, payload, runtime, monkeypatch):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+
+        parent = client.post("/investigations", json=payload).headers["location"]
+        url = parent + "/clarifications"
+        change = {"clues": {"order_reference": "SHOP-283"}}
+        entered, release = Event(), Event()
+        run = service.run_investigation
+
+        def paused(*args):
+            entered.set()
+            assert release.wait(10)
+            return run(*args)
+
+        graph = Mock(side_effect=paused)
+        monkeypatch.setattr(service, "run_investigation", graph)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            first = pool.submit(client.post, url, json=change)
+            try:
+                assert entered.wait(10)
+                same = client.post(url, json=change)
+                assert same.status_code == 201 and same.json()["execution_status"] == "running"
+                other = {**change, "payment_recognition": "recognized"}
+                assert client.post(url, json=other).status_code == 409
+            finally:
+                release.set()
+            saved = first.result()
+        assert saved.status_code == 201 and saved.json()["execution_status"] == "completed"
+        assert saved.json()["id"] == same.json()["id"] == client.get(parent).json()["continuation_id"]
+        assert client.post(url, json=other).status_code == 409
+        assert graph.call_count == 1
+        with runtime.connect() as db:
+            assert db.scalar(select(func.count()).select_from(TABLE)) == 2
+
+    @pytest.mark.parametrize("development", [(9, True, None, (), "none")], indirect=True)
+    def test_interrupted_child_remains_visible_without_replay(self, client, payload, runtime, provider, monkeypatch):
+        parent = client.post("/investigations", json=payload).headers["location"]
+        url = parent + "/clarifications"
+        change = {"clues": {"order_reference": "SHOP-283"}}
+        with monkeypatch.context() as patcher:
+            patcher.setattr(service, "EMPLOYEE_ID", uuid4())
+            assert client.post(url, json=change).status_code == 404
+        with patch.object(service, "_finish", side_effect=SQLAlchemyError):
+            lost = client.post(url, json=change)
+        assert lost.status_code == 503
+        key = lost.json()["id"]
+        calls = provider.call_count
+        assert client.get(parent).json()["continuation_id"] == key
+        running = client.get("/investigations/" + key).json()
+        assert running["execution_status"] == "running"
+        assert client.post(url, json=change).json() == running
+        assert provider.call_count == calls

@@ -229,7 +229,10 @@ def render(out: "InvestigationOutcome", req: Requirements, supplied: tuple[Provi
     if not out.routing:
         raise ValueError("No routing decision")
     action = out.routing.action
-    required = tuple(PROVISIONS[k] for k in req.mandatory)
+    catalog = PROVISIONS
+    if out.financial:
+        from app.investigations.policy_v5 import PROVISIONS as catalog
+    required = tuple(catalog[k] for k in req.mandatory)
     citations = required if supplied else ()
     if selection:
         mapping = aliases(supplied)
@@ -253,6 +256,10 @@ def render(out: "InvestigationOutcome", req: Requirements, supplied: tuple[Provi
     if failure in ("outside_scope", "retrieval_failed", "missing_provision"):
         limits.append("Policy support unavailable. Verify the applicable procedure with a specialist.")
     step = req.next_step if supplied else out.routing.instruction
+    if out.financial and not supplied:
+        step = "Refer to operations for policy verification. Withhold deadlines and eligibility."
+    if out.financial and out.financial.expected_refund is not None:
+        limits.append("The submitted merchant decision supports a comparison, not an independent legal entitlement.")
     return Recommendation(action=action, finding=req.finding, next_step=step, missing=req.missing,
                           limitations=tuple(limits), citations=citations, failure=failure,
                           source="validated_selection" if selection else "fallback" if failure else "protective")
@@ -264,19 +271,28 @@ def validate_policy(out: "InvestigationOutcome", record: PolicyRecord) -> None:
 
     events = record.events
     p = out.provenance
-    if isinstance(p, PairedEvidence):
+    if out.financial:
+        tx = out.sources.payment.transaction
+        if events != (Event(channel=tx.channel, initiated_at=tx.initiated_at),):
+            raise ValueError("Incorrect payment scope")
+    elif isinstance(p, PairedEvidence):
         if events != tuple(Event(channel=t.transaction.channel, initiated_at=t.transaction.initiated_at)
                            for t in p.payments):
             raise ValueError("Incorrect paired event scope")
     elif (len(events) != int(p is not None)
           or p and events[0].initiated_at > p.receipt_issued_at):
         raise ValueError("Incorrect payment scope")
-    req = requirements_v4(out, events)
+    catalog = PROVISIONS
+    if out.financial:
+        from app.investigations.policy_v5 import PROVISIONS as catalog, requirements_v5
+        req = requirements_v5(out, events)
+    else:
+        req = requirements_v4(out, events)
     supplied = record.supplied
     result = record.recommendation
     failed = result.failure
     unavailable = failed in ("outside_scope", "retrieval_failed", "missing_provision")
-    expected = tuple(PROVISIONS[k] for k in req.mandatory)
+    expected = tuple(catalog[k] for k in req.mandatory)
     ranked = record.ranked
     ordered = tuple(dict.fromkeys((*ranked, *(p.section_id for p in expected))))
     if (req != record.requirements or bool(supplied) == unavailable
@@ -284,7 +300,7 @@ def validate_policy(out: "InvestigationOutcome", record: PolicyRecord) -> None:
             or ranked and (unavailable or not events or result.action == "urgent_review")
             or supplied and tuple(p.section_id for p in supplied) != ordered
             or len(set(supplied)) != len(supplied)
-            or any(item != PROVISIONS.get(item.code) or item.code not in (*req.mandatory, "1.2", "4.1")
+            or any(item != catalog.get(item.code) or item.code not in (*req.mandatory, "1.2", "4.1")
                    for item in supplied)):
         raise ValueError("Invalid policy evidence")
     urgent = out.routing and out.routing.action == "urgent_review"

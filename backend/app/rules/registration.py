@@ -6,7 +6,7 @@ from enum import StrEnum
 from uuid import UUID
 
 from app.agent.graph import EvidenceProvenance, InvestigationOutcome, PairedEvidence
-from app.investigations.contracts import Complaint
+from app.investigations.contracts import INDIA, Complaint
 from app.investigations.policy_v4 import PROVISIONS
 from app.rules.reconciliation import PairedResult
 
@@ -34,9 +34,14 @@ class DuplicateScope:
 
 
 def candidate(complaint: Complaint, out: InvestigationOutcome) -> DuplicateScope | Withheld:
-    """Evaluate the validated saved V4 facts before independent banking and overlap checks."""
+    """Evaluate the validated saved duplicate facts before independent banking and overlap checks."""
     if complaint.payment_recognition != "recognized" or out.assertion != "ordinary":
         return Withheld.RECOGNITION
+    if out.duplicate_v5 and (
+        complaint.clues and (complaint.clues.refund_reference or complaint.clues.promised_amount)
+        or any(item.kind not in ("timeout", "payment_confirmed") for item in complaint.observations)
+    ):
+        return Withheld.EVIDENCE
     if out.dispute_sources:
         return Withheld.BANKING_DISPUTE
     if not out.routing or out.routing.action != "financial_review" or out.routing.dispute_statuses:
@@ -46,7 +51,17 @@ def candidate(complaint: Complaint, out: InvestigationOutcome) -> DuplicateScope
             or out.fallback_reason or r is None or r.determination != "determined"
             or r.reasons != ("duplicate_debit",) or len(complaint.receipts) != 1):
         return Withheld.FINDING
-    amount = complaint.receipts[0].amount
+    receipt = complaint.receipts[0]
+    if out.duplicate_v5:
+        clues = complaint.clues
+        if (not out.events or any(o.order_reference not in (None, receipt.order_reference)
+                                  or o.observed_at < out.events[0].initiated_at for o in complaint.observations)
+                or clues and (clues.amount not in (None, receipt.amount)
+                              or clues.order_reference not in (None, receipt.order_reference)
+                              or clues.merchant_name and clues.merchant_name.casefold() != receipt.merchant_name.casefold()
+                              or clues.purchase_date not in (None, out.events[0].initiated_at.astimezone(INDIA).date()))):
+            return Withheld.EVIDENCE
+    amount = receipt.amount
     if (amount <= 0 or r.purchase_obligation != amount or r.outstanding_excess != amount
             or r.gross_posted_debits != 2 * amount or r.net_deduction != 2 * amount
             or r.posted_reversal_credits or r.posted_refund_credits

@@ -224,3 +224,18 @@ test('reopened financial review offers explicit recovery without assuming eligib
   assert.doesNotMatch(render({ ...fields, action: undefined }), /Check for proposal/)
   assert.doesNotMatch(render({ ...fields, policy }), /Check for proposal/)
 })
+
+test('uncertain refund does not convert unmatched credits to posted money or allow registration', () => {
+  const html = render({ financial: { association:'linked', issue:'refund', movement:'unmatched_reference',
+    gross_posted_debits:'280', posted_refund_credits:'0', posted_reversal_credits:'0',
+    expected_refund:'280', refund_balance:null, unallocated_credits:'280', recoverable:null,
+    clock:'not_applicable' },
+    result:{ status:'unresolved', net_deduction:null, outstanding_excess:null },
+    clarification:[{source:'refund_trace',request:'Check the merchant trace.'}],
+    routing:{action:'clarify',instruction:'Check',dispute_statuses:[]} })
+  assert.match(html,/Unallocated credits/)
+  assert.match(html,/₹0.00/)
+  assert.match(html,/Unknown/)
+  assert.match(html,/Add clarification/)
+  assert.doesNotMatch(html,/Approve registration|Outstanding excess/)
+})
