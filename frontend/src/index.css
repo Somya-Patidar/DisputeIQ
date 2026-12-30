@@ -212,6 +212,7 @@ dd, strong { font-weight: 570; }
 dialog { margin: auto; width: min(460px, 94%); border-radius: 15px; padding: 24px; color: var(--foreground); }
 dialog::backdrop { background: #0b1d4066; }
 .icon { width: 32px; height: 32px; border-radius: 6px; }
+input.customer-search:not(:placeholder-shown) { padding-right: 44px; }
 .customer-list { max-height: 50dvh; overflow: auto; }
 .customer-list button { display: block; text-align: left; width: 100%; border-top: 1px solid var(--line); padding: 10px; color: var(--foreground); overflow-wrap: anywhere; }
 .customer-list button:focus-visible { outline-offset: -3px; }

@@ -78,12 +78,25 @@ class InvestigationView(BaseModel):
     assessment: Assessment | None = None
 
 
-def customers(engine: Engine, limit: int, offset: int) -> list[CustomerOption]:
+def customers(engine: Engine, limit: int, offset: int, search: str = "") -> list[CustomerOption]:
     statement = (
         select(Customer.customer_id, Customer.full_name)
         .where(Customer.created_at <= M2_SNAPSHOT)
-        .order_by(Customer.full_name, Customer.customer_id).limit(limit).offset(offset)
     )
+    term = search.strip()
+    if term:
+        # PostgreSQL text cannot contain NUL. Treat LIKE wildcards as literal input.
+        if "\x00" in term:
+            return []
+        try:
+            customer_id = UUID(term)
+            if term.lower() not in (str(customer_id), customer_id.hex):
+                return []
+        except ValueError:
+            statement = statement.where(Customer.full_name.icontains(term, autoescape=True))
+        else:
+            statement = statement.where(Customer.customer_id == customer_id)
+    statement = statement.order_by(Customer.full_name, Customer.customer_id).limit(limit).offset(offset)
     with engine.connect() as db:
         return [CustomerOption.model_validate(row) for row in db.execute(statement).mappings()]
 

@@ -60,8 +60,8 @@ def health() -> HealthResponse:
 
 @app.get("/customers")
 def customers(db: Database, limit: int = Query(25, ge=1, le=100),
-              offset: int = Query(0, ge=0, le=10000)) -> list[service.CustomerOption]:
-    return service.customers(db, limit, offset)
+              offset: int = Query(0, ge=0, le=10000), search: str = "") -> list[service.CustomerOption]:
+    return service.customers(db, limit, offset, search)
 
 
 @app.post("/investigations", status_code=201, responses={500: {"model": service.InvestigationView}})

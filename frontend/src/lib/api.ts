@@ -147,8 +147,10 @@ export function isId(value: unknown): value is string {
 }
 
 export const pageSize = 10
-export async function customers(offset: number, signal: AbortSignal): Promise<Customer[]> {
-  const response = await fetch(`/api/customers?limit=${pageSize + 1}&offset=${offset}`, { signal })
+export async function customers(offset: number, signal: AbortSignal, search = ''): Promise<Customer[]> {
+  const params = new URLSearchParams({ limit: String(pageSize + 1), offset: String(offset) })
+  if (search.trim()) params.set('search', search.trim())
+  const response = await fetch('/api/customers?' + params, { signal })
   if (!response.ok) throw new Error('Customer list unavailable')
   const rows: unknown = await response.json()
   if (!Array.isArray(rows) || !rows.every(row => isId(row?.customer_id) && typeof row.full_name === 'string')) {

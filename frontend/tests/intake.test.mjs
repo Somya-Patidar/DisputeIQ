@@ -125,3 +125,16 @@ test('continuation sends only additional evidence and never the parent customer 
   assert.equal(url, '/api'+location+'/clarifications')
   assert.deepEqual(JSON.parse(options.body), {receipts:[], payment_recognition:null, clues:{order_reference:'NEW'}})
 })
+
+test('search encodes literal customer text and preserves offset, lookahead and cancellation', async t => {
+  const fetch = t.mock.method(globalThis, 'fetch', async () => Response.json([]))
+  const { signal } = new AbortController()
+  assert.deepEqual(await customers(20, signal, '  A & B%_#  '), [])
+  const [url, options] = fetch.mock.calls[0].arguments
+  assert.equal(url, '/api/customers?limit=11&offset=20&search=A+%26+B%25_%23')
+  assert.equal(options.signal, signal)
+  await customers(0, signal, '   ')
+  assert.equal(fetch.mock.calls[1].arguments[0], '/api/customers?limit=11&offset=0')
+  fetch.mock.mockImplementation(async () => new Response(null, {status: 503}))
+  await assert.rejects(customers(0, signal, id), /Customer list unavailable/)
+})

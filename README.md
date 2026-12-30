@@ -46,7 +46,7 @@ npm run dev -- --host 127.0.0.1 --port 5173 --strictPort
 
 Open [DisputeIQ](http://127.0.0.1:5173). Vite proxies `/api` to the loopback backend on port 8000 and strips that prefix. To use another local backend, set `DISPUTEIQ_API_TARGET` in the frontend shell before starting Vite. A production host must provide equivalent routing. Keep credentials on the server. Press Ctrl+C to stop Vite.
 
-Customer selection loads one page at a time and requires the configured backend. Enter the complaint and leave payment recognition unspecified unless the customer supplied it. Add up to two receipts if available. Use INR and India time at or before 10 January 2026, 6:00 PM IST. For two orders the investigation supports the same merchant and amount with distinct references. Missing evidence can lead to clarification.
+Search **Select customer** by part of a name or a full customer UUID. Search covers all eligible customers. Check the UUID for namesakes and explicitly select a row. Clearing the search restores the first page. Choosing a different customer clears the previous draft. Enter the complaint and leave payment recognition unspecified unless the customer supplied it. Add up to two receipts if available. Use INR and India time at or before 10 January 2026, 6:00 PM IST. For two orders the investigation supports the same merchant and amount with distinct references. Missing evidence can lead to clarification.
 
 **Run investigation creates a saved record and can call Gemini.** Open investigation accepts a UUID. A saved link uses `/#/investigations/<uuid>`. Reopening or refreshing reads the saved status. If submission is uncertain, check the returned ID before considering a new submission. A completed execution can leave a complaint unresolved.
 
@@ -305,7 +305,7 @@ Use only the local synthetic environment. A fixed simulated employee can access 
 
 | Request | Behavior |
 | --- | --- |
-| `GET /customers?limit=25&offset=0` | Returns customer IDs and names in stable name and ID order. Limit is 1–100 and offset is 0–10000. |
+| `GET /customers?limit=25&offset=0` | Optional `search` matches a case-insensitive name substring or an exact UUID before pagination. Blank search returns all eligible customers in stable name and ID order. Limit is 1–100 and offset is 0–10000. |
 | `POST /investigations` | Accepts only `customer_id` and `complaint`. Commits a running row, executes the graph once and saves the terminal state. |
 | `GET /investigations/{id}` | Reads the saved employee-scoped view without running the graph. |
 | `POST /evidence/pdf` | Send a raw `application/pdf` body for local preview. No customer ID, database or model call. |
