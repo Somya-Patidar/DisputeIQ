@@ -486,6 +486,8 @@ This consumes provider quota. It sends up to three single-attempt requests with 
 
 ### Optional live investigation check
 
+For the separate six-case development smoke, see [live Gemini results and reproduction instructions](evaluation/benchmarks/live_gemini.md). It consumes live quota and requires separate authorization.
+
 Run only for an authorized live experiment. This command sends synthetic complaint and evidence data to Gemini and consumes quota. It requires the configured default Gemini model and key, the existing populated local development database and restricted application login. Run from the repository root in a separate process.
 
 ```bash
