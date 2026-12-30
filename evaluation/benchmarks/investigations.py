@@ -1,4 +1,4 @@
-"""Offline graph evaluation. Only the pinned development partition is enabled."""
+"""Offline graph evaluation. Provision one synthetic partition per invocation."""
 
 import argparse
 import json
@@ -20,6 +20,7 @@ from app.investigations.contracts import EMPLOYEE_ID, Complaint, InvestigationCo
 from app.config import LLMSettings
 from migrations.database import APP, MIGRATOR, guarded_connection, verify_identity
 from migrations.schema import APPROVAL_REVISION, check_test_schema
+from scripts.generation import dataset
 from scripts.generation.common import Receipt
 from scripts.generation.dataset import Complaint as Submission, Dataset, Observation, generate_dataset
 from scripts.generation.development_input import DEVELOPMENT_BASELINE
@@ -36,6 +37,20 @@ def development() -> Dataset:
             or any(m.partition != "development" for m in data.private.values())
             or fingerprint(data) != DEVELOPMENT_BASELINE):
         raise ValueError("Unapproved development snapshot")
+    return data
+
+
+def held_out() -> Dataset:
+    """Restrict the frozen, partition-seeded plan before any groups are built."""
+    plan = dataset._plan(42, OPTIONS["cases_per_scenario"])
+    selected = [group for group in plan if group[2] == "held_out"]
+    if len(selected) != 100:
+        raise ValueError("Unexpected partition size")
+    with patch.object(dataset, "_plan", return_value=selected):
+        data = generate_dataset(seed=42, **OPTIONS)
+    if (len(data.complaints) != 100 or data.complaints.keys() != data.private.keys()
+            or any(m.partition != "held_out" for m in data.private.values())):
+        raise ValueError("Unexpected partition membership")
     return data
 
 
@@ -173,8 +188,8 @@ def execute(source: Submission, engine: Engine) -> Result:
         return Result({}, "", False, frozenset(), failure=type(exc).__name__)
 
 
-def evaluate() -> dict:
-    data = development()
+def evaluate(split: str) -> dict:
+    data = {"development": development, "held-out": held_out}[split]()
     settings = LLMSettings(_env_file=None, gemini_api_key="offline", llm_max_retries=0)
     sdk = Mock()
     sdk.interactions.create.side_effect = respond
@@ -185,16 +200,16 @@ def evaluate() -> dict:
     # Join only after all executions finish and the test fixtures are removed.
     scores = [score(data.private[key], result)
               for key, result in zip(data.complaints, results, strict=True)]
-    return dict(protocol=VERSION, baseline=BASELINE, split="development", fingerprint=DEVELOPMENT_BASELINE,
+    return dict(protocol=VERSION, baseline=BASELINE, split=split, fingerprint=fingerprint(data),
                 results=summarize(scores))
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--split", required=True, choices=["development"])
-    parser.parse_args()
+    parser.add_argument("--split", required=True, choices=["development", "held-out"])
+    args = parser.parse_args()
     try:
-        report = evaluate()
+        report = evaluate(args.split)
     except Exception as exc:
         raise SystemExit(f"Evaluation stopped ({type(exc).__name__}). Check isolated test prerequisites.") from None
     print(json.dumps(report, indent=2))
