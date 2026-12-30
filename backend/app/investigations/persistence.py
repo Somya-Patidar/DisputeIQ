@@ -2,7 +2,7 @@
 
 import json
 import re
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from decimal import Decimal
 from typing import Literal, Self
 from uuid import UUID
@@ -19,7 +19,8 @@ from app.agent.graph import (
     M2_SNAPSHOT, EvidenceProvenance, InvestigationOutcome, PairedEvidence, fallback_explanation,
 )
 from app.banking.evidence import Posting
-from app.investigations.policy_v4 import PolicyRecord, validate_policy
+from app.rules.financial import Financial, Sources, describe, review, route
+from app.investigations.policy_v4 import Event, PolicyRecord, validate_policy
 from app.investigations.contracts import InvestigationResult
 from app.rules.routing import Assertion, DisputeSource, Route, decide
 from app.rules.reconciliation import PairedResult, ReconciliationResult, duplicate_reason, reconcile_pair
@@ -212,10 +213,92 @@ class RoutingEvidence(_Stored):
     routing: Route
 
 
+class OutcomeV5(_Stored):
+    version: Literal["v5"]
+    kind: Literal["payment_review"]
+    sources: Sources
+    financial: Financial
+    discovery: DiscoveryRecord | None
+    assertion: Assertion
+    routing: Route
+    dispute_sources: tuple[DisputeSource, ...]
+    result: InvestigationResult
+    termination_reason: Literal["determined", "indeterminate"]
+    explanation: str
+    metrics: Metrics
+    policy: PolicyRecord | None
+
+    def restore(self) -> InvestigationOutcome:
+        f = review(self.sources, M2_SNAPSHOT)
+        # Earlier V5 labelled an exact mixed recovery as a reversal. Preserve that
+        # historical description only with matching credits and manual review.
+        if (self.financial.movement == "payment_reversed" and f.review_required
+                and f.movement != "unmatched_reference" and f.posted_reversal_credits
+                and f.posted_refund_credits
+                and f.gross_posted_debits == f.posted_reversal_credits + f.posted_refund_credits):
+            f = f.model_copy(update={"movement": "payment_reversed"})
+        tx = self.sources.payment.transaction
+        disputes = self.dispute_sources
+        m = self.metrics
+        _validate_metrics(m)
+        if (len({d.dispute_id for d in disputes}) != len(disputes)
+                or any(d.transaction_id != tx.transaction_id or d.disputed_amount <= 0
+                       or not tx.initiated_at <= d.opened_at <= M2_SNAPSHOT
+                       or d.closed_at and not d.opened_at <= d.closed_at <= M2_SNAPSHOT
+                       or d.status in ("CLOSED", "REJECTED", "RESOLVED") and not d.closed_at
+                       for d in disputes)):
+            raise ValueError("Invalid dispute evidence")
+        d, trace = self.discovery, self.sources.trace
+        if (trace and not d or d and (
+                not d.checked_payment or d.disputes != len(disputes)
+                or d.reason not in ("discovery_only", "discovery_clarify")
+                or d.truncated != bool(trace and trace.has_more)
+                or d.purchases is not None and not d.linked_refund and d.purchases != 1
+                or (f.association == "candidate") != ("order_confirmation" in d.missing)
+                or ("refund_trace" in d.missing) != bool(trace and not trace.linked)
+                or d.related_refunds != len(self.sources.payment.refunds)
+                or d.refunds != (len(trace.candidates) if trace else None)
+                or d.linked_refund != bool(trace and trace.linked)
+                or d.exact_reference != (trace.exact if trace else None)
+                or d.unallocated_credits != (trace.unallocated_credits if trace else 0)
+                or m.tool_executions != len(d.operations) + 2
+                or m.logical_calls != 1 + int(bool(d.follow_up)))):
+            raise ValueError("Invalid discovery provenance")
+        expected = "indeterminate" if f.review_required or f.missing else "determined"
+        if (self.financial != f or self.routing != route(f, self.assertion, disputes, M2_SNAPSHOT)
+                or self.result != InvestigationResult(status="unresolved", net_deduction=f.net_deduction)
+                or self.explanation != describe(f) or self.termination_reason != expected
+                or m.logical_calls > 2 or m.api_attempts > 4 or m.tool_executions > MAX_OPERATIONS):
+            raise ValueError("Invalid financial reconstruction")
+        out = InvestigationOutcome(
+            self.result, None, expected, None, m, Explanation(self.explanation, "deterministic"),
+            assertion=self.assertion, dispute_sources=disputes, routing=self.routing,
+            events=(Event(channel=tx.channel, initiated_at=tx.initiated_at),), policy=self.policy,
+            discovery=d, sources=self.sources, financial=f,
+        )
+        if self.policy:
+            _validate_metrics(self.policy.metrics)
+            validate_policy(out, self.policy)
+        return out
+
+
 def serialize_outcome(outcome: InvestigationOutcome) -> dict[str, object]:
     if outcome.policy and (not outcome.routing or outcome.events != outcome.policy.events):
         raise ValueError("Policy requires consistent event and routing provenance")
+    if outcome.financial:
+        saved = OutcomeV5(
+            version="v5", kind="payment_review", sources=outcome.sources, financial=outcome.financial,
+            discovery=outcome.discovery, assertion=outcome.assertion, routing=outcome.routing,
+            dispute_sources=outcome.dispute_sources, result=outcome.result, metrics=outcome.metrics,
+            explanation=outcome.explanation.text, termination_reason=outcome.termination_reason, policy=outcome.policy,
+        )
+        if saved.restore() != outcome:
+            raise ValueError("Financial outcome mismatch")
+        return saved.model_dump(mode="json")
     fields = asdict(outcome)
+    fields.pop("sources")
+    fields.pop("financial")
+    fields.pop("duplicate_v5")
     fields.pop("events")
     fields.pop("policy")
     fields.pop("discovery")
@@ -229,6 +312,8 @@ def serialize_outcome(outcome: InvestigationOutcome) -> dict[str, object]:
         data.update(RoutingEvidence.model_validate(extra).model_dump(mode="json"), version="v3")
         if outcome.policy is not None:
             data.update(version="v4", policy=outcome.policy.model_dump(mode="json"))
+        if outcome.duplicate_v5:
+            data.update(version="v5", kind="duplicate")
         if outcome.discovery:
             data.update(version="discovery_v1", discovery=outcome.discovery.model_dump(mode="json"))
         deserialize_outcome(data)
@@ -238,6 +323,20 @@ def serialize_outcome(outcome: InvestigationOutcome) -> dict[str, object]:
 def deserialize_outcome(data: dict[str, object]) -> InvestigationOutcome:
     if not isinstance(data, dict):
         raise ValueError("Expected an outcome object")
+    if data.get("version") == "v5":
+        if data.get("kind") == "duplicate":
+            # The duplicate branch deliberately preserves every V4 evidence check.
+            raw = data.copy()
+            raw.pop("kind")
+            raw["version"] = "v4" if "policy" in raw else "v3"
+            restored = deserialize_outcome(raw)
+            if not restored.reconciliation:
+                raise ValueError("Missing duplicate investigation")
+            return replace(restored, duplicate_v5=True)
+        saved = OutcomeV5.model_validate_json(json.dumps(data, allow_nan=False), strict=True)
+        if saved.model_dump(mode="json") != data:
+            raise ValueError("Noncanonical financial record")
+        return saved.restore()
     extra = {}
     policy = None
     discovery = None

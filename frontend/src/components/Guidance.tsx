@@ -51,19 +51,26 @@ function fallbackText(failure: Policy['failure']) {
   }
 }
 
-export function NextStep({ view }: { view: Investigation }) {
+export function NextStep({ view, start }: { view: Investigation; start: () => void }) {
   const { policy, routing } = view
   const { instruction, statuses, route, fallback, urgent } = guidance(view)
+  const questions = view.clarification || []
+  const internal = questions.some(q => q.source === 'operations')
   const review = routing?.action === 'manual_review' || routing?.action === 'clarify'
   return <Card className="panel guidance">
     <div className={'step ' + (urgent ? 'danger' : review ? 'warning' : '')} role={urgent ? 'alert' : undefined}>
       <div className="eyebrow"><Icon name={urgent ? 'alert' : 'arrow'} />Recommended next step</div>
-      <h2>{route ?? 'No saved instruction'}</h2>
-      {instruction && <p>{instruction}</p>}
+      <h2>{internal ? 'Operations review required' : route ?? 'No saved instruction'}</h2>
+      {!questions.length && instruction && <p>{instruction}</p>}
     </div>
-    {!urgent && routing?.action !== 'clarify' && <RegistrationPanel view={view} />}
+    {!!questions.length && <section>
+      {questions.map(q => <div key={q.source} className="mb-3">
+        <h3 className="capitalize">{q.source.replaceAll('_',' ')} evidence</h3><p>{q.request}</p></div>)}
+      {!internal && !view.continuation_id && <button className="primary" onClick={start}>Add clarification</button>}
+    </section>}
+    {!urgent && !view.financial && !view.clarification?.length && routing?.action !== 'clarify' && <RegistrationPanel view={view} />}
     {!!statuses.length && <section className="disputes">
-      <h3>Existing duplicate disputes</h3>
+      <h3>Existing disputes</h3>
       <div className="flex flex-wrap gap-2">
         {statuses.map((status, i) => <span className="basis" key={i}>{status}</span>)}
       </div>
@@ -72,7 +79,7 @@ export function NextStep({ view }: { view: Investigation }) {
       <h3><Icon name="info" size={16} />Fallback guidance</h3>
       <p>{fallbackText(policy.failure)}</p>
     </section>}
-    {!!policy?.missing.length && <section>
+    {!questions.length && !!policy?.missing.length && <section>
       <h3>Missing evidence</h3>
       {policy.missing.map(line => <p key={line}>{line}</p>)}
     </section>}

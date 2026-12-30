@@ -261,3 +261,38 @@ def test_changed_evidence_needs_fresh_identity(client, runtime, payload):
         assert propose(db, key) == replacement
         assert db.scalar(select(func.count()).select_from(events)) == 2
         assert db.scalar(select(decisions.c.action_id)) is None
+
+
+@pytest.mark.parametrize("development", [("S2", 0), ("S2", 2), ("F8", 0, True)], indirect=True)
+def test_enriched_v5_registration(client, runtime, payload, development, provider):
+    receipt = payload["complaint"]["receipts"][0]
+    payload["complaint"]["clues"] = {"merchant_name": receipt["merchant_name"], "amount": receipt["amount"]}
+    payload["complaint"]["payment_recognition"] = "recognized"
+    response = client.post("/investigations", json=payload)
+    assert response.status_code == 201
+    row = record(runtime)
+    assert row["outcome"]["version"] == "v5" and row["outcome"]["kind"] == "duplicate"
+    assert response.json()["action"]["status"] == "pending"
+    calls = provider.call_count
+    assert client.get(response.headers["location"]).json() == response.json()
+    assert provider.call_count == calls
+
+
+@pytest.mark.parametrize("development", [("S2", 2)], indirect=True)
+def test_paired_duplicate_with_conflicting_observation_cannot_register(client, payload):
+    receipt = payload["complaint"]["receipts"][0]
+    payload["complaint"].update(payment_recognition="recognized", observations=[{
+        "source": "merchant", "kind": "payment_confirmed", "order_reference": "different-order",
+        "observed_at": receipt["issued_at"],
+    }])
+    response = client.post("/investigations", json=payload)
+    assert response.status_code == 201 and response.json()["action"] is None
+
+
+@pytest.mark.parametrize("development", [("S2", 2)], indirect=True)
+def test_paired_purchase_date_mismatch_cannot_register(client, payload):
+    payload["complaint"].update(payment_recognition="recognized", clues={"purchase_date": "2020-01-01"})
+    response = client.post("/investigations", json=payload)
+    assert response.status_code == 201
+    assert response.json()["action"] is None
+    assert response.json()["result"]["outstanding_excess"] is None

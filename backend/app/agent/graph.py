@@ -15,15 +15,16 @@ from sqlalchemy import Connection, Engine
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.agent.budget import BudgetExhausted, InvestigationBudget, Metrics
-from app.agent.discovery import DiscoveryRecord, Stop as _Stop, collect, discover, dispatch
+from app.agent.discovery import DiscoveryRecord, Stop as _Stop, collect, conflicting, discover, dispatch
 from app.agent.finalization import Explanation, explain, explain_pair, minimize
 from app.agent.tools import BankingTools, Discovery, receipt_scope
 from app.banking.disputes import DisputeEvidence
 from app.banking.evidence import PaymentEvidence, Posting
 from app.banking.search import TransactionCandidate
-from app.investigations.contracts import Instant, InvestigationInput, InvestigationResult, Receipt
+from app.investigations.contracts import INDIA, Instant, InvestigationInput, InvestigationResult, Receipt
 from app.llm.gemini import Gemini, GeminiError
 from app.investigations.policy_v4 import Event, PolicyRecord
+from app.rules.financial import Financial, Sources, describe, review, route
 from app.rules.routing import Assertion, DisputeSource, Route, decide, recognition
 from app.rules.reconciliation import (
     PairedResult, ReconciliationResult, matches_receipt, reconcile_pair, reconcile_payment,
@@ -68,6 +69,9 @@ class InvestigationOutcome:
     events: tuple[Event, ...] = field(default=(), compare=False)
     policy: PolicyRecord | None = None
     discovery: DiscoveryRecord | None = None
+    sources: Sources | None = None
+    financial: Financial | None = None
+    duplicate_v5: bool = False
 
 
 class _State(TypedDict):
@@ -87,19 +91,34 @@ class _Run:
     reconciliation: ReconciliationResult | None = None
     outcome: InvestigationOutcome | None = None
     discovery: DiscoveryRecord | None = None
+    sources: Sources | None = None
+    financial: Financial | None = None
 
 
 def _plan(state: _State, runtime: Runtime[_Run]) -> _State:
     run = runtime.context
+    if recognition(run.case.complaint) != "denied" and conflicting(run.case.complaint):
+        return {"fallback": "contradictory_evidence"}
     if run.tools.adaptive:
         run.discovery = discover(run.case.complaint, run.tools, run.engine, run.gemini, run.budget)
+        if run.discovery.checked_payment and not run.discovery.truncated:
+            ref, = run.tools.payments
+            payment = run.tools.payments[ref]
+            if len({e.entry_id for e in payment.ledger_entries if e.direction == "DEBIT"}) <= 1:
+                run.selected_refs = (ref,)
+                try:
+                    _review(run, payment)
+                except ValueError:
+                    run.selected_refs = ()
+                    run.discovery = None
+                    return {"fallback": "inconsistent_evidence"}
         return {"fallback": run.discovery.reason}
     receipt = run.case.complaint.receipts[0]
     if recognition(run.case.complaint) == "denied":
         run.search_arguments = {"amount": format(receipt.amount, "f")}
         return {"fallback": None}
     data = json.dumps({
-        "complaint": minimize(run.case.complaint.text), "merchant_name": minimize(receipt.merchant_name),
+        "complaint": minimize(run.case.complaint.text), "merchant_name": "[reviewed]" if receipt.pdf else minimize(receipt.merchant_name),
         "amount": format(receipt.amount, "f"), "currency": receipt.currency,
     })
     prompt = (
@@ -126,10 +145,11 @@ def _plan(state: _State, runtime: Runtime[_Run]) -> _State:
     if (call.name != SEARCH or not isinstance(call.id, str) or not call.id
             or not call.id.isprintable() or any(c.isspace() for c in call.id)):
         return {"fallback": "invalid_call"}
-    prepared = run.tools.prepare_search(call.arguments)
+    args = run.tools.planning_arguments(call.arguments)
+    prepared = run.tools.prepare_search(args)
     if isinstance(prepared, str):
         return {"fallback": prepared}
-    run.search_arguments = call.arguments
+    run.search_arguments = args
     return {"fallback": None}
 
 
@@ -183,6 +203,23 @@ def _discover(run: _Run, db: Connection) -> tuple[tuple[str, TransactionCandidat
     raise _Stop("clarification_required")
 
 
+def _review(run: _Run, payment: PaymentEvidence) -> None:
+    complaint = run.case.complaint
+    tx = payment.transaction
+    clues = complaint.review_clues(tx.merchant_order_reference, tx.initiated_at)
+    reference = clues.refund_reference if clues else None
+    scoped = payment.model_copy(update={
+        "clearings": tuple(c.model_copy(update={"network_reference": None}) for c in payment.clearings),
+        "refunds": tuple(r.model_copy(update={"refund_reference": None})
+                         if r.refund_reference != reference else r for r in payment.refunds),
+    })
+    sources = Sources(payment=scoped, receipt=complaint.receipts[0] if complaint.receipts else None,
+                      clues=clues, observations=complaint.observations, trace=run.tools.trace,
+                      interpretation=run.tools.interpretation)
+    run.financial = review(sources, run.case.context.effective_at)
+    run.sources = sources
+
+
 def _investigate(state: _State, runtime: Runtime[_Run]) -> _State:
     run = runtime.context
     try:
@@ -201,8 +238,18 @@ def _investigate(state: _State, runtime: Runtime[_Run]) -> _State:
 
     try:
         receipts = run.case.complaint.receipts
+        clues = run.case.complaint.clues
+        if clues and clues.purchase_date and payments[0].transaction.initiated_at.astimezone(INDIA).date() != clues.purchase_date:
+            return {"fallback": "receipt_mismatch"}
         if len(payments) == 1:
-            run.reconciliation = reconcile_payment(payments[0], receipts[0], cutoff=run.case.context.effective_at)
+            payment = payments[0]
+            debit_count = len({e.entry_id for e in payment.ledger_entries if e.direction == "DEBIT"})
+            if debit_count <= 1 and (run.case.complaint.observations or clues or payment.refunds
+                                     or payment.reversals or not debit_count
+                                     or run.tools.interpretation in ("failed_payment", "refund", "mixed")):
+                _review(run, payment)
+            else:
+                run.reconciliation = reconcile_payment(payment, receipts[0], cutoff=run.case.context.effective_at)
         else:
             pair = (payments[0], payments[1])
             run.reconciliation = reconcile_pair(pair, receipts, run.case.context.effective_at)
@@ -274,6 +321,15 @@ def _outcome(
 
 def _finalize(state: _State, runtime: Runtime[_Run]) -> _State:
     run = runtime.context
+    if run.financial:
+        f = run.financial
+        run.outcome = InvestigationOutcome(
+            InvestigationResult(status="unresolved", net_deduction=f.net_deduction), None,
+            "indeterminate" if f.review_required or f.missing else "determined", None,
+            run.budget.metrics(monotonic() - run.started), Explanation(describe(f), "deterministic"),
+            sources=run.sources, financial=f,
+        )
+        return state
     explanation = None
     if isinstance(run.reconciliation, PairedResult):
         explanation = explain_pair(run.reconciliation, sum(len(run.tools.disputes[ref]) for ref in run.selected_refs))
@@ -322,7 +378,7 @@ def _financial_investigation(case: InvestigationInput, engine: Engine) -> Invest
     if case.context.effective_at != M2_SNAPSHOT:
         return _outcome(budget, started, "unsupported_snapshot")
 
-    declarations = tools.discovery_tools()
+    declarations = tools.planning_tools()
     with Gemini(tools=declarations, budget=budget) as gemini:
         run = _Run(case, gemini, tools, engine, budget, started)
         try:
@@ -334,10 +390,10 @@ def _financial_investigation(case: InvestigationInput, engine: Engine) -> Invest
         assert run.outcome is not None
         records = tuple(
             DisputeSource.from_record(d) for ref in run.selected_refs for d in run.tools.disputes[ref]
-        ) if run.outcome.provenance else ()
+        ) if run.outcome.provenance or run.outcome.sources else ()
         events = tuple(Event(channel=run.tools.payments[ref].transaction.channel,
                              initiated_at=run.tools.payments[ref].transaction.initiated_at)
-                       for ref in run.selected_refs) if run.outcome.provenance else ()
+                       for ref in run.selected_refs) if run.outcome.provenance or run.outcome.sources else ()
         return replace(run.outcome, dispute_sources=records, events=events, discovery=run.discovery)
 
 
@@ -347,5 +403,9 @@ def run_investigation(case: InvestigationInput, engine: Engine) -> Investigation
         return out
     assertion = recognition(case.complaint)
     amount = case.complaint.receipts[0].amount if case.complaint.receipts else None
-    routing = decide(assertion, out.fallback_reason, out.termination_reason, out.dispute_sources, amount)
-    return replace(out, assertion=assertion, routing=routing)
+    if out.financial:
+        routing = route(out.financial, assertion, out.dispute_sources, M2_SNAPSHOT)
+    else:
+        routing = decide(assertion, out.fallback_reason, out.termination_reason, out.dispute_sources, amount)
+    enriched = bool(out.reconciliation and (case.complaint.clues or case.complaint.observations))
+    return replace(out, assertion=assertion, routing=routing, duplicate_v5=enriched)

@@ -117,7 +117,8 @@ def conflicting(complaint: Complaint) -> bool:
 def _prompt(complaint: Complaint) -> str:
     clues = complaint.clues or Clues()
     text = complaint.text
-    for key in (clues.refund_reference, clues.order_reference, *(r.order_reference for r in complaint.receipts)):
+    for key in (clues.refund_reference, clues.order_reference, *(r.order_reference for r in complaint.receipts),
+                *(o.order_reference for o in complaint.observations)):
         if key:
             text = re.sub(re.escape(key), "[reference]", text, flags=re.IGNORECASE)
     return (
@@ -132,7 +133,7 @@ def _prompt(complaint: Complaint) -> str:
 
 
 def _choose(gemini: Gemini, budget: InvestigationBudget, message: str | dict[str, str],
-            available: set[str]) -> tuple[Choice, str]:
+            available: set[str], tools: BankingTools) -> tuple[Choice, str]:
     budget.request()
     try:
         answer = gemini.send(message)
@@ -150,7 +151,7 @@ def _choose(gemini: Gemini, budget: InvestigationBudget, message: str | dict[str
                    else "invalid_call")
     if (not call.id or not call.id.isprintable() or any(c.isspace() for c in call.id)
             or isinstance(message, dict) and call.id in message
-            or call.arguments != ({} if call.name == SEARCH else {"refund_ref": "refund_1"})):
+            or tools.planning_arguments(call.arguments) != ({} if call.name == SEARCH else {"refund_ref": "refund_1"})):
         raise Stop("invalid_call")
     return call.name, call.id
 
@@ -168,7 +169,8 @@ def _check(tools: BankingTools, db: Connection, complaint: Complaint, missing: l
             candidate = matches.get(ref)
         elif len(matches) == 1 and not page.has_more:
             ref, candidate = page.candidates[0]
-            if not page.clues.merchant_order_reference:
+            effective = complaint.review_clues(candidate.merchant_order_reference, candidate.initiated_at)
+            if not page.clues.merchant_order_reference and not (effective and effective.order_reference):
                 missing.append("order_confirmation")
         if not ref or page.has_more:
             missing.append("purchase_details")
@@ -220,7 +222,7 @@ def discover(complaint: Complaint, tools: BankingTools, engine: Engine,
             raise Stop("discovery_clarify")
         if any(o.kind == "confirmation_unknown" for o in complaint.observations):
             missing.append("merchant_confirmation")
-        initial, key = _choose(gemini, budget, _prompt(complaint), available)
+        initial, key = _choose(gemini, budget, _prompt(complaint), available, tools)
         choice = initial
         for _ in range(2):
             if choice in ("clarify", "insufficient"):
@@ -252,7 +254,7 @@ def discover(complaint: Complaint, tools: BankingTools, engine: Engine,
             if tools.trace:
                 observation["exact_reference"] = tools.trace.exact
                 observation["unallocated_credit"] = bool(tools.trace.unallocated_credits)
-            follow_up, _ = _choose(gemini, budget, {key: json.dumps(observation)}, available)
+            follow_up, _ = _choose(gemini, budget, {key: json.dumps(observation)}, available, tools)
             choice = follow_up
         reason = "discovery_clarify" if missing else "discovery_only"
     except Stop as stop:

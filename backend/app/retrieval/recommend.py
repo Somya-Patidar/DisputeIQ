@@ -14,8 +14,9 @@ from app.config import LLMSettings
 from app.llm.gemini import Gemini, StructuredError
 from app.retrieval.corpus import SNAPSHOT, SOP
 from app.investigations.policy_v4 import (
-    Failure, PolicyRecord, PROVISIONS, Provision, Rejection, Requirements, Selection, aliases, render,
+    Failure, PolicyRecord, Provision, Rejection, Requirements, Selection, aliases, render,
 )
+from app.investigations.policy_v5 import PROVISIONS
 from app.retrieval.guidance import InapplicableEvidence, merge, requirements
 from app.retrieval.search import Retrieval, Retriever
 
@@ -39,6 +40,9 @@ def selection_schema(req: Requirements, action: str, supplied: tuple[Provision, 
 def prompt(req: Requirements, action: str, supplied: tuple[Provision, ...], search: Retrieval) -> str:
     # Only the original fictional procedure may be projected as passage text.
     passages = {p.id: p.text for p in search.eligible_parents if p.source == SOP}
+    # Send only reviewed paraphrases for regulatory citations. Never transmit RBI text.
+    if any(code.startswith("tat_") for code in req.mandatory):
+        passages.update({item.section_id: item.guidance for item in supplied if item.code.startswith("tat_")})
     if (action not in ("financial_review", "existing_dispute")
             or not supplied or any(p.section_id not in passages for p in supplied)):
         raise Rejection("inapplicable_evidence")

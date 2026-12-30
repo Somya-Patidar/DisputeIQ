@@ -12,6 +12,7 @@ interface Props {
   view: Investigation
   refresh: () => void
   back: () => void
+  start: () => void
 }
 
 function InvestigationHeader({ view, refresh, back }: Props) {
@@ -50,7 +51,7 @@ function InvestigationHeader({ view, refresh, back }: Props) {
 
 function Finding({ view }: { view: Investigation }) {
   const { label, headline, provisional, amounts } = financialSummary(view)
-  return <Card className="panel finding">
+  return <Card className={view.financial ? "panel finding payment" : "panel finding"}>
     <div>
       <div className={'eyebrow ' + (provisional ? 'provisional' : '')}>
         <Icon name={view.termination_reason === 'determined' ? 'check' : 'info'} />{label}
@@ -78,14 +79,18 @@ export function Result(props: Props) {
   const { urgent } = guidance(view)
   return <article className="case">
     <InvestigationHeader {...props} />
+    {(view.parent_id || view.continuation_id) && <div className="notice mb-4">
+      {view.parent_id && <p>Continued from <a href={'#/investigations/'+view.parent_id}>{view.parent_id}</a></p>}
+      {view.continuation_id && <p>Later investigation · <a href={'#/investigations/'+view.continuation_id}>{view.continuation_id}</a></p>}
+    </div>}
     {view.execution_status !== 'completed' ? <>
       <Incomplete view={view} />
       {view.context && <Card className="panel mt-4"><ComplaintContext context={view.context} /></Card>}
     </> :
       <div className={'result-layout' + (urgent ? ' urgent' : '')}>
-        {urgent && <NextStep view={view} />}
+        {urgent && <NextStep start={props.start} view={view} />}
         <Finding view={view} />
-        {!urgent && <NextStep view={view} />}
+        {!urgent && <NextStep start={props.start} view={view} />}
         <Evidence view={view} />
         {view.policy && <PolicyReferences policy={view.policy} />}
       </div>}

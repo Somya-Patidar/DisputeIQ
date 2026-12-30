@@ -264,3 +264,10 @@ code { font-size: 13px; overflow-wrap: anywhere; }
   .security-inline { display: flex; padding: 8px 0 0; gap: 8px; }
   .customer small { word-break: break-all; }
 }
+.details { border-top: 1px solid var(--line); padding-top: 20px; }
+.details select { display: block; width: 100%; min-width: 0; min-height: 44px; border: 1px solid #cbd5e3; border-radius: 8px; padding: 8px; background: white; font-weight: 400; }
+.details label { min-width: 0; margin: 0; }
+.details label :is(input, select) { margin-top: 5px; }
+.details dialog { width: min(590px,94vw); max-height: 92dvh; overflow: auto; }
+.details .review .row label { flex: 1; }
+.details input[hidden] { display:none; }

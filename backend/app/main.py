@@ -1,13 +1,16 @@
 from typing import Annotated, Literal
 from uuid import UUID
 
-from fastapi import Depends, FastAPI, Query, Request, Response
+from fastapi import HTTPException, Depends, FastAPI, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ValidationError
 from sqlalchemy import Engine
 from sqlalchemy.exc import SQLAlchemyError
 
+from starlette.concurrency import run_in_threadpool
+from app.evidence.pdf import MAX_BYTES, Preview, preview
+from app.investigations.clarification import Addition
 from app.actions import business, workflow
 from app.actions.contracts import Action, Conflict, Decision, Event, Unavailable
 from app.db.session import get_engine
@@ -63,6 +66,8 @@ def customers(db: Database, limit: int = Query(25, ge=1, le=100),
 
 @app.post("/investigations", status_code=201, responses={500: {"model": service.InvestigationView}})
 def investigate(body: InvestigationRequest, db: Database, response: Response) -> service.InvestigationView:
+    if body.complaint.parent_id is not None:
+        raise service.InvalidComplaint
     view = service.start_investigation(db, body.customer_id, body.complaint)
     response.headers["Location"] = f"/investigations/{view.id}"
     if view.execution_status == "failed":
@@ -93,3 +98,27 @@ def recover(id: UUID, db: Database) -> Action | None:
 @app.get("/investigations/{id}/timeline")
 def timeline(id: UUID, db: Database) -> list[Event]:
     return business.timeline(db, id)
+
+
+@app.post("/investigations/{id}/clarifications", status_code=201)
+def clarify(id: UUID, body: Addition, db: Database, response: Response) -> service.InvestigationView:
+    view = service.continue_investigation(db, id, body)
+    response.headers["Location"] = f"/investigations/{view.id}"
+    if view.execution_status == "failed":
+        response.status_code = 500
+    return view
+
+
+@app.post("/evidence/pdf")
+async def pdf_preview(request: Request) -> Preview:
+    if request.headers.get("content-type") != "application/pdf":
+        raise HTTPException(415, "Expected a digital PDF.")
+    data = bytearray()
+    async for part in request.stream():
+        if len(data) + len(part) > MAX_BYTES:
+            raise HTTPException(413, "PDF exceeds 2 MiB.")
+        data.extend(part)
+    try:
+        return await run_in_threadpool(preview, bytes(data))
+    except ValueError:
+        raise HTTPException(422, "Use a readable, unencrypted digital PDF of up to five pages with labelled fields.") from None

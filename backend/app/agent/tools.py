@@ -3,7 +3,7 @@
 import re
 from dataclasses import dataclass
 from datetime import datetime, time
-from typing import Literal
+from typing import Literal, get_args
 from uuid import UUID
 
 from google.genai import interactions
@@ -18,7 +18,7 @@ from app.banking.refunds import RefundTrace, trace_refund_reference
 from app.banking.search import (
     TransactionCandidate, TransactionSearch, TransactionSearchResult, search_transactions,
 )
-from app.investigations.contracts import INDIA, Clues, Complaint, InvestigationInput, Receipt
+from app.investigations.contracts import INDIA, Clues, Complaint, Interpretation, InvestigationInput, Receipt
 
 
 class _Search(TransactionSearch):
@@ -176,12 +176,17 @@ class BankingTools:
         self, investigation: InvestigationInput, *, budget: InvestigationBudget | None = None,
     ) -> None:
         self._budget = budget
+        self.interpretation: Interpretation | None = None
         self._discoveries: list[Discovery] = []
         self._context = investigation.context
         receipts = investigation.complaint.receipts
         self._receipt = receipt_scope(receipts)
         self.adaptive = investigation.complaint.clues is not None or bool(investigation.complaint.observations)
         self._clues = investigation.complaint.clues or Clues()
+        # Preserve complete merchant/amount discovery across retries. Exact refund
+        # references can instead anchor a purchase missing a bank-side order.
+        if self._receipt and not self._clues.refund_reference:
+            self.adaptive = False
         self.purchase = purchase_scope(investigation.complaint) if self.adaptive else None
         self.trace: RefundTrace | None = None
         self.linked_ref: str | None = None
@@ -200,6 +205,30 @@ class BankingTools:
         if self._clues.refund_reference:
             result.extend(tool for tool in TOOLS if tool["name"] == TRACE)
         return result
+
+    def planning_tools(self) -> list[interactions.FunctionParam]:
+        # Interpretation is a claim about the complaint, never a banking filter.
+        declarations = []
+        for tool in self.discovery_tools():
+            parameters = tool["parameters"]
+            props = dict(parameters["properties"])
+            props["interpretation"] = {
+                "type": "string", "enum": list(get_args(Interpretation)),
+                "description": "Optional reading of the customer report, independent of banking facts.",
+            }
+            declarations.append({**tool, "parameters": {**parameters, "properties": props}})
+        return declarations
+
+    def planning_arguments(self, arguments: object) -> dict | None:
+        if not isinstance(arguments, dict):
+            return None
+        args = arguments.copy()
+        if "interpretation" in args:
+            intent = args.pop("interpretation")
+            if intent not in get_args(Interpretation):
+                return None
+            self.interpretation = intent
+        return args
 
     def _prepare(self, name: str, arguments: object) -> TransactionSearch | _Lookup | _Trace | str:
         """Return a frozen effective operation or a fixed rejection code."""

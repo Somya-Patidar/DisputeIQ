@@ -1429,3 +1429,58 @@ def test_injected_call_cannot_escape_discovery_declarations(script):
     assert out.metrics.tool_executions == 0
     assert [t["name"] for t in script.client.interactions.create.call_args.kwargs["tools"]] == [TRACE]
     script.engine.connect.assert_not_called()
+
+
+def test_optional_interpretation_has_no_banking_authority(script):
+    scripted(script, call({"interpretation": "refund"}))
+    single = payment(TX)
+    script.payment.return_value = single.model_copy(update={
+        "clearings": single.clearings[:1], "ledger_entries": single.ledger_entries[:1],
+    })
+    out = round_trip(run_investigation(submitted({"order_reference": "order"}), script.engine))
+    assert out.sources.interpretation == "refund"
+    assert out.financial.issue == "payment" and out.financial.expected_refund is None
+    assert out.financial.net_deduction == Decimal("19.55")
+    assert out.routing.action == "clarify"
+    assert script.search.call_args.args[2].merchant_order_reference == "order"
+    scripted(script, call({"interpretation": "settled"}))
+    out = run_investigation(submitted({"order_reference": "order"}), script.engine)
+    assert out.metrics.tool_executions == 0
+
+
+@pytest.mark.parametrize("source,reference,offset,linked", [
+    ("merchant", "order", 1, True),
+    ("processor", "order", 1, True),
+    ("merchant", "another", 1, False),
+    ("merchant", "order", -1, False),
+    ("customer", "order", 1, False),
+])
+def test_submitted_order_after_unique_scoped_search(script, source, reference, offset, linked):
+    scripted(script, call({}))
+    single = payment(TX)
+    script.payment.return_value = single.model_copy(update={
+        "clearings": single.clearings[:1], "ledger_entries": single.ledger_entries[:1],
+    })
+    observation = dict(source=source, kind="confirmation_unknown", order_reference=reference,
+                       observed_at=START + timedelta(minutes=offset))
+    case = submitted(PURCHASE, observations=[observation])
+    out = round_trip(run_investigation(case, script.engine))
+    assert script.search.call_args.args[2].merchant_order_reference is None
+    assert out.result.net_deduction == (Decimal("19.55") if linked else None)
+    assert ("order_confirmation" in out.discovery.missing) != linked
+    assert out.financial.deadline is None
+
+
+def test_conflicting_observed_orders_cannot_anchor_or_leak(script):
+    scripted(script, call({}))
+    single = payment(TX)
+    script.payment.return_value = single.model_copy(update={
+        "clearings": single.clearings[:1], "ledger_entries": single.ledger_entries[:1],
+    })
+    case = submitted(PURCHASE, "The shop also mentioned external-123.", observations=[
+        dict(source="merchant", kind="confirmation_unknown", order_reference=ref, observed_at=NOW)
+        for ref in ("order", "external-123")
+    ])
+    out = round_trip(run_investigation(case, script.engine))
+    assert out.financial.association == "candidate" and out.result.net_deduction is None
+    assert out.routing.action == "manual_review"

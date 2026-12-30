@@ -69,6 +69,36 @@ export function guidance({ policy, routing }: Investigation) {
 
 export function financialSummary(view: Investigation) {
   const { result, policy, termination_reason: reason, outstanding_hold: hold } = view
+  const f = view.financial
+  if (f) {
+    const candidate = f.association === 'candidate'
+    const provisional = candidate || reason === 'indeterminate'
+    const rows = [{ label:'Posted debits', value:inr(f.gross_posted_debits) }]
+    function show(label: string, amount?: string | null) { rows.push({label, value:inr(amount)}) }
+    function positive(amount: string | null) { return amount != null && /[1-9]/.test(amount) }
+    if (hold == null || positive(hold) || !positive(f.gross_posted_debits)) show('Authorization hold', hold)
+    if (positive(f.posted_reversal_credits) || f.movement.includes('reversal')) show('Reversal credits', f.posted_reversal_credits)
+    if (f.issue === 'refund') {
+      show('Expected · submitted', f.expected_refund)
+      show('Posted refunds', f.posted_refund_credits)
+      show('Remaining refund', f.refund_balance)
+    }
+    if (positive(f.unallocated_credits)) show('Unallocated credits', f.unallocated_credits)
+    if (f.recoverable !== null) show('Unrestored debit', f.recoverable)
+    show('Net deduction', result?.net_deduction)
+    const headlines: Record<string,string> = {
+      authorization_hold:'Authorization held without a posted debit', timeout_after_approval:'Checkout timed out after approval',
+      payment_reversed:'Posted reversal restored the debit', reversal_pending:'Reversal pending', partial_reversal:'Partial reversal posted',
+      fulfilment_failed:'Payment posted · fulfilment issue reported', unmatched_reference:'Refund credit attribution unresolved',
+      refund_processing:'Refund processing', issuer_received:'Issuer received refund · posting pending',
+      refund_credited:'Refund credited', refund_failed:'Refund attempt failed', partial_refund:'Partial refund credited',
+      credit_observed:'Credit observed · allocation under review', reported_not_submitted:'Refund reported as unsubmitted',
+      submission_unverified:'Refund submission unverified', posted_debit:'Purchase debit posted', no_posted_debit:'No posted debit',
+    }
+    return { amounts:rows, label:candidate ? 'Unconfirmed candidate · movements only' :
+      provisional ? 'Provisional finding' : 'Financial finding', provisional,
+      headline:headlines[f.movement] || f.movement.replaceAll('_',' ') }
+  }
   const hasAmounts = result?.net_deduction != null || result?.outstanding_excess != null || hold != null
   const amounts = hasAmounts ? [
     { label: 'Net deduction', value: inr(result?.net_deduction) },
