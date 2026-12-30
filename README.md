@@ -4,7 +4,13 @@ DisputeIQ helps issuing-bank employees investigate **duplicate deductions, faile
 
 Only an eligible duplicate deduction can lead to an internal dispute registration. **An employee must explicitly approve the proposal** before the application can register it. No funds move.
 
-![Duplicate investigation showing two posted debits, the excess deduction, banking evidence and policy references](docs/screenshots/investigation-result.png)
+## Product Demo
+
+[▶ Watch the demo (1 min 27 sec)](https://drive.google.com/file/d/1v6HIhZiqrGW1tncxeUaiTMsAsBfaO_BA/view?usp=sharing)
+
+[![DisputeIQ investigation dashboard](docs/screenshots/investigation-result.png)](https://drive.google.com/file/d/1v6HIhZiqrGW1tncxeUaiTMsAsBfaO_BA/view?usp=sharing)
+
+*The demo and screenshots use synthetic banking records and controlled Gemini and policy retrieval fixtures.*
 
 *All screenshots show the application with synthetic development records and controlled Gemini and policy retrieval fixtures.*
 
